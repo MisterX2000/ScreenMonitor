@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0-rc.3] - 2026-12-26
+
+### Fixed
+- Scoped `egui::Color32` to the macOS `clear_color` branch so Linux and Windows Clippy (`-D warnings`) builds pass cleanly.
+
 ## [2.0.0-rc.2] - 2026-12-26
 
 ### Added
@@ -47,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed legacy C# WinForms project and Azure Pipelines configuration.
 
 <!-- next-url -->
-[Unreleased]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.2...HEAD
+[Unreleased]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.3...HEAD
+[2.0.0-rc.3]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.2...v2.0.0-rc.3
 [2.0.0-rc.2]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.1...v2.0.0-rc.2
 [2.0.0-rc.1]: https://github.com/MisterX2000/ScreenMonitor/compare/v0.4...v2.0.0-rc.1

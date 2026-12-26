@@ -1,6 +1,6 @@
 [package]
 name = "screenmonitor"
-version = "2.0.0-rc.2"
+version = "2.0.0-rc.3"
 edition = "2024"
 rust-version = "1.95"
 description = "Lightweight cross-platform screen monitor and Picture-in-Picture preview utility"
