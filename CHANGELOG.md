@@ -9,6 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0-rc.2] - 2026-12-26
+
+### Added
+- Declarative CLI argument parsing via `clap` with `--version` / `-V`, unknown-flag errors, and config path in `--help`.
+- Full-frame SIMD XXH3 frame hashing (`xxhash-rust`) to reliably detect even single-pixel changes without skipping bytes.
+
+### Changed
+- Switched refresh rate display to a hybrid FPS / seconds format (`60 fps`–`1 fps`, `2.5s`, `5s`) with microsecond pacing for accurate 60/30 fps.
+- Upgraded crate to Rust Edition 2024 (`rust-version = "1.95"`) and scoped `eframe` `x11`/`wayland` features to Linux targets.
+- Optimized capture pipeline: worker-side `egui::ColorImage` conversion, dirty-tracked updates to eliminate per-frame metadata cloning, and `parking_lot` synchronization.
+- Modularized `app.rs` by extracting `platform.rs` (isolated macOS `unsafe` opacity & borderless resize) and `ui.rs`, using typed keyboard actions and clean `eframe 0.38` `App::logic()` / `App::ui()` separation.
+
+### Removed
+- Removed redundant direct `image` dependency from `Cargo.toml`.
+
 ## [2.0.0-rc.1] - 2026-12-26
 
 ### Added
@@ -32,5 +47,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed legacy C# WinForms project and Azure Pipelines configuration.
 
 <!-- next-url -->
-[Unreleased]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.1...HEAD
+[Unreleased]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.2...HEAD
+[2.0.0-rc.2]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.1...v2.0.0-rc.2
 [2.0.0-rc.1]: https://github.com/MisterX2000/ScreenMonitor/compare/v0.4...v2.0.0-rc.1
