@@ -95,12 +95,31 @@ impl CropRect {
         w / h.max(1.0)
     }
 
-    /// Converts to `egui` texture UV coordinates.
-    pub fn to_uv(self) -> egui::Rect {
-        egui::Rect::from_min_max(
-            egui::pos2(self.min_x, self.min_y),
-            egui::pos2(self.max_x, self.max_y),
-        )
+    /// Maps this normalized crop onto integer pixel coordinates `(x, y, w, h)` within `(full_w, full_h)`.
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    pub fn to_pixel_rect(self, full_w: u32, full_h: u32) -> (i32, i32, u32, u32) {
+        let fw = full_w.max(1);
+        let fh = full_h.max(1);
+        let x = (self.min_x.clamp(0.0, 1.0) * fw as f32).floor() as i32;
+        let y = (self.min_y.clamp(0.0, 1.0) * fh as f32).floor() as i32;
+        let max_x = (self.max_x.clamp(0.0, 1.0) * fw as f32).ceil() as i32;
+        let max_y = (self.max_y.clamp(0.0, 1.0) * fh as f32).ceil() as i32;
+        let x = x.clamp(0, fw as i32 - 1);
+        let y = y.clamp(0, fh as i32 - 1);
+        let w = (max_x - x).max(1).min(fw as i32 - x) as u32;
+        let h = (max_y - y).max(1).min(fh as i32 - y) as u32;
+        (x, y, w, h)
+    }
+
+    /// Computes UV coordinates for `self` inside a texture that covers only `captured`.
+    pub fn uv_within(self, captured: CropRect) -> egui::Rect {
+        let cw = captured.width().max(1e-6);
+        let ch = captured.height().max(1e-6);
+        let min_x = ((self.min_x - captured.min_x) / cw).clamp(0.0, 1.0);
+        let min_y = ((self.min_y - captured.min_y) / ch).clamp(0.0, 1.0);
+        let max_x = ((self.max_x - captured.min_x) / cw).clamp(0.0, 1.0);
+        let max_y = ((self.max_y - captured.min_y) / ch).clamp(0.0, 1.0);
+        egui::Rect::from_min_max(egui::pos2(min_x, min_y), egui::pos2(max_x, max_y))
     }
 }
 
@@ -183,5 +202,52 @@ mod tests {
         // 1920x1080 cropped to half width -> 960x1080
         let ratio = crop.aspect_ratio(1920, 1080);
         assert!((ratio - (960.0 / 1080.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn to_pixel_rect_clamps_and_rounds_conservatively() {
+        assert_eq!(
+            CropRect::full().to_pixel_rect(1920, 1080),
+            (0, 0, 1920, 1080)
+        );
+        let crop = CropRect {
+            min_x: 0.25,
+            min_y: 0.5,
+            max_x: 0.75,
+            max_y: 1.0,
+        };
+        assert_eq!(crop.to_pixel_rect(1920, 1080), (480, 540, 960, 540));
+
+        // Degenerate or out-of-bounds crops stay inside the monitor with size >= 1.
+        let edge = CropRect {
+            min_x: 1.2,
+            min_y: -0.2,
+            max_x: 1.5,
+            max_y: 0.0,
+        };
+        assert_eq!(edge.to_pixel_rect(100, 50), (99, 0, 1, 1));
+    }
+
+    #[test]
+    fn uv_within_maps_sub_and_full_textures() {
+        let crop = CropRect {
+            min_x: 0.2,
+            min_y: 0.4,
+            max_x: 0.7,
+            max_y: 0.9,
+        };
+        // When the texture matches the crop exactly, UVs span [0, 1].
+        let exact = crop.uv_within(crop);
+        assert!((exact.min.x - 0.0).abs() < 1e-5);
+        assert!((exact.min.y - 0.0).abs() < 1e-5);
+        assert!((exact.max.x - 1.0).abs() < 1e-5);
+        assert!((exact.max.y - 1.0).abs() < 1e-5);
+
+        // When the texture covers the full monitor, uv_within matches to_uv().
+        let full = crop.uv_within(CropRect::full());
+        assert!((full.min.x - 0.2).abs() < 1e-5);
+        assert!((full.min.y - 0.4).abs() < 1e-5);
+        assert!((full.max.x - 0.7).abs() < 1e-5);
+        assert!((full.max.y - 0.9).abs() < 1e-5);
     }
 }

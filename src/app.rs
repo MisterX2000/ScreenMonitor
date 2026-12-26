@@ -125,6 +125,7 @@ pub struct ScreenMonitorApp {
     pub(crate) monitors: Vec<MonitorInfo>,
     pub(crate) active_monitor_idx: usize,
     pub(crate) texture: Option<egui::TextureHandle>,
+    pub(crate) texture_crop: CropRect,
     pub(crate) frame_size: [u32; 2],
     pub(crate) last_error: Option<String>,
     pub(crate) actual_fps: f32,
@@ -139,8 +140,9 @@ pub struct ScreenMonitorApp {
     expected_inner_size: Option<Vec2>,
     pending_aspect_snap: Option<(Instant, Vec2, Option<Vec2>)>,
     did_initial_title: bool,
-    #[cfg(target_os = "macos")]
-    last_applied_macos_opacity: Option<f32>,
+    needs_initial_scale_resize: bool,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    last_applied_native_opacity: Option<(u32, bool)>,
 }
 
 impl ScreenMonitorApp {
@@ -154,6 +156,7 @@ impl ScreenMonitorApp {
         );
 
         let active_monitor_idx = config.monitor_index;
+        let needs_initial_scale_resize = config.window_size.is_none();
         Self {
             config,
             session_no_save,
@@ -163,6 +166,7 @@ impl ScreenMonitorApp {
             monitors: Vec::new(),
             active_monitor_idx,
             texture: None,
+            texture_crop: CropRect::full(),
             frame_size: [1920, 1080],
             last_error: None,
             actual_fps: 0.0,
@@ -177,8 +181,9 @@ impl ScreenMonitorApp {
             expected_inner_size: None,
             pending_aspect_snap: None,
             did_initial_title: false,
-            #[cfg(target_os = "macos")]
-            last_applied_macos_opacity: None,
+            needs_initial_scale_resize,
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            last_applied_native_opacity: None,
         }
     }
 
@@ -186,26 +191,42 @@ impl ScreenMonitorApp {
         self.config.save_settings && !self.session_no_save
     }
 
-    /// Alpha applied to egui content. On macOS, native `NSWindow::setAlphaValue` fades the
-    /// entire window cleanly while keeping the standard title bar and border intact.
+    /// Alpha applied to egui content. On macOS and Windows, native window opacity APIs fade the
+    /// entire window cleanly while keeping standard title bars and borders intact.
     pub(crate) fn render_opacity(&self) -> f32 {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             1.0
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             self.config.opacity
         }
     }
 
-    #[cfg(target_os = "macos")]
-    fn sync_macos_opacity(&mut self, frame: &eframe::Frame) {
-        if self.last_applied_macos_opacity == Some(self.config.opacity) {
-            return;
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn sync_native_opacity(&mut self, frame: &eframe::Frame) {
+        let key = (self.config.opacity.to_bits(), self.click_through);
+        #[cfg(target_os = "macos")]
+        {
+            if self.last_applied_native_opacity == Some(key) {
+                return;
+            }
+            if crate::platform::set_macos_window_opacity(frame, self.config.opacity) {
+                self.last_applied_native_opacity = Some(key);
+            }
         }
-        if crate::platform::set_macos_window_opacity(frame, self.config.opacity) {
-            self.last_applied_macos_opacity = Some(self.config.opacity);
+        #[cfg(target_os = "windows")]
+        {
+            let force = self.last_applied_native_opacity != Some(key);
+            if crate::platform::set_windows_window_opacity(
+                frame,
+                self.config.opacity,
+                self.click_through,
+                force,
+            ) {
+                self.last_applied_native_opacity = Some(key);
+            }
         }
     }
 
@@ -260,9 +281,9 @@ impl ScreenMonitorApp {
         }
         self.worker.set_interval(self.config.refresh_interval());
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
-            self.last_applied_macos_opacity = None;
+            self.last_applied_native_opacity = None;
         }
 
         self.apply_scale_resize(ctx);
@@ -320,6 +341,22 @@ impl ScreenMonitorApp {
         (self.frame_size[0].max(1), self.frame_size[1].max(1))
     }
 
+    fn active_logical_dimensions(&self) -> (f32, f32) {
+        let (w, h) = self.active_dimensions();
+        #[cfg(target_os = "windows")]
+        {
+            let scale = self
+                .monitors
+                .get(self.active_monitor_idx)
+                .map_or(1.0, MonitorInfo::scale_factor);
+            (w as f32 / scale, h as f32 / scale)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            (w as f32, h as f32)
+        }
+    }
+
     fn has_real_dimensions(&self) -> bool {
         !self.monitors.is_empty() || self.texture.is_some()
     }
@@ -332,9 +369,13 @@ impl ScreenMonitorApp {
         }
     }
 
-    fn active_crop_pixel_size(&self) -> (f32, f32) {
-        let (raw_w, raw_h) = self.active_dimensions();
-        self.current_crop().pixel_size(raw_w, raw_h)
+    fn active_crop_logical_size(&self) -> (f32, f32) {
+        let (raw_w, raw_h) = self.active_logical_dimensions();
+        let crop = self.current_crop();
+        (
+            raw_w * crop.width().max(crate::crop::MIN_CROP_SPAN),
+            raw_h * crop.height().max(crate::crop::MIN_CROP_SPAN),
+        )
     }
 
     fn active_aspect_ratio(&self) -> f32 {
@@ -346,7 +387,7 @@ impl ScreenMonitorApp {
         if !self.has_real_dimensions() {
             return;
         }
-        let (eff_w, eff_h) = self.active_crop_pixel_size();
+        let (eff_w, eff_h) = self.active_crop_logical_size();
         self.config.scale =
             compute_effective_scale(eff_w, eff_h, inner_size, self.status_bar_height());
     }
@@ -365,7 +406,7 @@ impl ScreenMonitorApp {
     }
 
     pub(crate) fn apply_scale_resize(&mut self, ctx: &egui::Context) {
-        let (eff_w, eff_h) = self.active_crop_pixel_size();
+        let (eff_w, eff_h) = self.active_crop_logical_size();
         let bar_h = self.status_bar_height();
         let raw_target = Vec2::new(eff_w / self.config.scale, eff_h / self.config.scale + bar_h);
         let target = snap_window_size_to_aspect(
@@ -542,6 +583,10 @@ impl ScreenMonitorApp {
             self.mark_dirty();
         }
         ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(enabled));
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        {
+            self.last_applied_native_opacity = None;
+        }
         self.show_toast(
             ctx,
             if enabled {
@@ -603,6 +648,11 @@ impl ScreenMonitorApp {
             self.update_title(ctx);
         }
 
+        if self.needs_initial_scale_resize && !self.monitors.is_empty() {
+            self.needs_initial_scale_resize = false;
+            self.apply_scale_resize(ctx);
+        }
+
         if let Some(notice) = update.status_notice {
             self.show_toast(ctx, notice);
         }
@@ -611,8 +661,9 @@ impl ScreenMonitorApp {
         }
 
         if let Some(frame) = update.latest_frame {
-            self.frame_size = frame.size;
-            let expected_res = [frame.size[0] as usize, frame.size[1] as usize];
+            self.frame_size = frame.source_size;
+            self.texture_crop = frame.captured_crop;
+            let expected_res = frame.image.resolution();
             if let Some(tex) = &mut self.texture {
                 if tex.resolution() == expected_res {
                     tex.set_partial([0, 0], frame.image, egui::TextureOptions::LINEAR);
@@ -809,9 +860,9 @@ impl eframe::App for ScreenMonitorApp {
         self.handle_click_through_focus(ctx);
         self.maybe_save_config();
 
-        #[cfg(target_os = "macos")]
-        self.sync_macos_opacity(frame);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        self.sync_native_opacity(frame);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let _ = frame;
     }
 
@@ -826,14 +877,14 @@ impl eframe::App for ScreenMonitorApp {
         ui::render_preview(self, ui, &palette);
         ui::render_help_overlay(self, &ctx, &palette);
 
-        #[cfg(target_os = "macos")]
-        self.sync_macos_opacity(frame);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        self.sync_native_opacity(frame);
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let _ = frame;
     }
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             if visuals.dark_mode {
                 egui::Color32::from_rgb(10, 10, 14).to_normalized_gamma_f32()
@@ -841,7 +892,7 @@ impl eframe::App for ScreenMonitorApp {
                 egui::Color32::from_rgb(232, 234, 240).to_normalized_gamma_f32()
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = visuals;
             [0.0, 0.0, 0.0, 0.0]

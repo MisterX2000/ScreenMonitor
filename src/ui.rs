@@ -447,14 +447,22 @@ pub(crate) fn render_preview(
             }
 
             let crop = app.current_crop();
+            let ppp = ctx.pixels_per_point().max(1.0);
             let fit_rect = if let Some(tex) = &app.texture {
                 let [fw, fh] = app.frame_size;
                 let aspect = crop.aspect_ratio(fw, fh);
                 let fit = fit_aspect(avail, aspect);
+                let target_w = (fit.width() * ppp).round().max(1.0) as u32;
+                let target_h = (fit.height() * ppp).round().max(1.0) as u32;
+                app.worker.set_capture_target([target_w, target_h], crop);
                 let tint = Color32::from_rgba_unmultiplied(255, 255, 255, bg_alpha);
-                ui.painter().image(tex.id(), fit, crop.to_uv(), tint);
+                ui.painter()
+                    .image(tex.id(), fit, crop.uv_within(app.texture_crop), tint);
                 Some(fit)
             } else {
+                let target_w = (avail.width() * ppp).round().max(1.0) as u32;
+                let target_h = (avail.height() * ppp).round().max(1.0) as u32;
+                app.worker.set_capture_target([target_w, target_h], crop);
                 let msg = app
                     .last_error
                     .as_deref()

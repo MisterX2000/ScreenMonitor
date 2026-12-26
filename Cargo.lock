@@ -2633,6 +2633,7 @@ dependencies = [
  "raw-window-handle",
  "serde",
  "toml",
+ "windows-sys 0.61.2",
  "winresource",
  "xcap",
  "xxhash-rust",

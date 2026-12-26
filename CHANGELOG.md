@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Optimized Windows screen capture with a persistent reusable GDI `DIBSection` and preview-sized crop/downscale before hashing and GPU texture upload, eliminating per-frame full-resolution allocations.
+- Eliminated `egui`'s double-repaint on newly captured frames by using a single immediate repaint trigger, halving GPU rendering overhead across all platforms.
+- Preferred `DX12` / `Vulkan` `wgpu` backends on Windows (with `LowPower` adapter preference) and switched Windows to an opaque viewport with native Win32 `SetLayeredWindowAttributes` window opacity.
+
+### Fixed
+- Fixed Windows borderless PiP (`B`) rendering invisible (drop shadow only) when `wgpu` fell back to OpenGL on VMware SVGA3D.
+- Fixed HiDPI window sizing on Windows so `Scale` uses logical display dimensions matching macOS instead of physical pixels.
+
 ## [2.0.0-rc.5] - 2026-12-26
 
 ### Changed

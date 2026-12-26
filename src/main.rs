@@ -32,9 +32,10 @@ fn main() -> eframe::Result {
         .with_min_inner_size([160.0, 100.0])
         .with_inner_size(config.window_size.unwrap_or([640.0, 384.0]));
 
-    // On macOS, `with_transparent(true)` clears the native title bar background and border.
-    // We keep an opaque native window and apply opacity via `NSWindow::setAlphaValue` instead.
-    #[cfg(not(target_os = "macos"))]
+    // On macOS and Windows, `with_transparent(true)` either clears native title bar chrome or
+    // enables `DwmEnableBlurBehindWindow`, which can leave the window invisible if the GL backend
+    // stalls in borderless mode. Keep an opaque native window and apply opacity via native OS APIs.
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         viewport = viewport.with_transparent(true);
     }
@@ -51,8 +52,23 @@ fn main() -> eframe::Result {
         viewport = viewport.with_icon(icon);
     }
 
+    let mut wgpu_options = eframe::WgpuConfiguration::default()
+        .with_surface_config(eframe::SurfaceConfig::LOW_LATENCY);
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut create_new) = wgpu_options.wgpu_setup {
+        create_new.power_preference = eframe::wgpu::PowerPreference::from_env()
+            .unwrap_or(eframe::wgpu::PowerPreference::LowPower);
+        #[cfg(target_os = "windows")]
+        {
+            // Prefer native DX12 / Vulkan on Windows so wgpu does not fall back to Mesa SVGA3D
+            // OpenGL, which can stall frame presentation in borderless PiP mode.
+            create_new.instance_descriptor.backends = eframe::wgpu::Backends::from_env()
+                .unwrap_or(eframe::wgpu::Backends::DX12 | eframe::wgpu::Backends::VULKAN);
+        }
+    }
+
     let options = eframe::NativeOptions {
         viewport,
+        wgpu_options,
         ..Default::default()
     };
 

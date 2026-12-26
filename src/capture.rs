@@ -8,6 +8,8 @@ use parking_lot::{Condvar, Mutex};
 use xcap::Monitor;
 use xxhash_rust::xxh3::Xxh3;
 
+use crate::crop::CropRect;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorInfo {
     pub id: u32,
@@ -16,10 +18,16 @@ pub struct MonitorInfo {
     pub height: u32,
     pub x: i32,
     pub y: i32,
+    pub scale_factor_milli: u32,
     pub is_primary: bool,
 }
 
 impl MonitorInfo {
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn scale_factor(&self) -> f32 {
+        (self.scale_factor_milli as f32 / 1000.0).max(0.5)
+    }
+
     pub fn display_label(&self, index: usize) -> String {
         let primary_tag = if self.is_primary { " [Primary]" } else { "" };
         format!(
@@ -34,7 +42,10 @@ impl MonitorInfo {
 }
 
 pub struct CapturedFrame {
-    pub size: [u32; 2],
+    /// Full source monitor dimensions in pixels (used for aspect ratio and scale math).
+    pub source_size: [u32; 2],
+    /// Normalized region covered by `image`.
+    pub captured_crop: CropRect,
     pub image: egui::ColorImage,
 }
 
@@ -97,6 +108,8 @@ struct WorkerControl {
     target_index: usize,
     target_id: Option<u32>,
     target_name: Option<String>,
+    target_preview_size: [u32; 2],
+    target_crop: CropRect,
     interval: Duration,
     paused: bool,
     force_refresh_monitors: bool,
@@ -137,6 +150,54 @@ pub(crate) fn rgba_to_color_image(size: [usize; 2], rgba: &[u8]) -> egui::ColorI
         .map(|&[r, g, b, a]| egui::Color32::from_rgba_premultiplied(r, g, b, a))
         .collect();
     egui::ColorImage::new(size, pixels)
+}
+
+/// Converts tightly packed top-down 32-bit BGRA GDI capture bytes into an opaque `egui::ColorImage`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn bgra_to_color_image(size: [usize; 2], bgra: &[u8]) -> egui::ColorImage {
+    let expected_len = size[0]
+        .checked_mul(size[1])
+        .and_then(|pixels| pixels.checked_mul(4))
+        .expect("frame dimensions overflow");
+    assert_eq!(
+        expected_len,
+        bgra.len(),
+        "size: {size:?}, bgra.len(): {}",
+        bgra.len()
+    );
+    let (chunks, remainder) = bgra.as_chunks::<4>();
+    debug_assert!(remainder.is_empty());
+    let pixels = chunks
+        .iter()
+        .map(|&[b, g, r, _]| egui::Color32::from_rgba_premultiplied(r, g, b, 255))
+        .collect();
+    egui::ColorImage::new(size, pixels)
+}
+
+/// Fits `(src_w, src_h)` into `(max_w, max_h)` while preserving aspect ratio and never upscaling.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn fit_capture_size(src_w: u32, src_h: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let sw = src_w.max(1);
+    let sh = src_h.max(1);
+    let mw = max_w.max(1);
+    let mh = max_h.max(1);
+    if sw <= mw && sh <= mh {
+        return (sw, sh);
+    }
+    let scale = (mw as f32 / sw as f32).min(mh as f32 / sh as f32);
+    let dw = (sw as f32 * scale).round().max(1.0).min(sw as f32) as u32;
+    let dh = (sh as f32 * scale).round().max(1.0).min(sh as f32) as u32;
+    (dw, dh)
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+fn crop_key(crop: CropRect) -> [u32; 4] {
+    [
+        crop.min_x.to_bits(),
+        crop.min_y.to_bits(),
+        crop.max_x.to_bits(),
+        crop.max_y.to_bits(),
+    ]
 }
 
 fn update_fps_ema(current_ema: f32, dt_secs: f32) -> f32 {
@@ -190,6 +251,7 @@ fn read_monitors() -> Result<(Vec<Monitor>, Vec<MonitorInfo>), String> {
         let height = m.height().unwrap_or(0);
         let x = m.x().unwrap_or(0);
         let y = m.y().unwrap_or(0);
+        let scale_factor_milli = (m.scale_factor().unwrap_or(1.0).max(0.5) * 1000.0).round() as u32;
         let is_primary = m.is_primary().unwrap_or(idx == 0);
         infos.push(MonitorInfo {
             id,
@@ -198,6 +260,7 @@ fn read_monitors() -> Result<(Vec<Monitor>, Vec<MonitorInfo>), String> {
             height,
             x,
             y,
+            scale_factor_milli,
             is_primary,
         });
     }
@@ -241,6 +304,8 @@ impl CaptureWorker {
                 target_index: fallback_index,
                 target_id: preferred_id,
                 target_name: preferred_name,
+                target_preview_size: [1280, 720],
+                target_crop: CropRect::full(),
                 interval: interval.max(Duration::from_millis(10)),
                 paused: false,
                 force_refresh_monitors: true,
@@ -295,6 +360,22 @@ impl CaptureWorker {
         let mut ctrl = lock.lock();
         ctrl.interval = interval.max(Duration::from_millis(10));
         cvar.notify_all();
+    }
+
+    pub fn set_capture_target(&self, preview_phys_size: [u32; 2], crop: CropRect) {
+        let (lock, cvar) = &*self.control;
+        let mut ctrl = lock.lock();
+        let crop_changed = ctrl.target_crop != crop;
+        let size_changed = preview_phys_size[0].abs_diff(ctrl.target_preview_size[0]) >= 8
+            || preview_phys_size[1].abs_diff(ctrl.target_preview_size[1]) >= 8;
+        if crop_changed || size_changed {
+            ctrl.target_crop = crop;
+            ctrl.target_preview_size = [preview_phys_size[0].max(1), preview_phys_size[1].max(1)];
+            if crop_changed {
+                ctrl.force_capture = true;
+            }
+            cvar.notify_all();
+        }
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -370,15 +451,19 @@ fn capture_loop(
 ) {
     let mut monitors: Vec<Monitor> = Vec::new();
     let mut monitor_infos: Vec<MonitorInfo> = Vec::new();
-    let mut last_hash: Option<(u64, u32, u32, u32)> = None;
+    let mut last_hash: Option<(u64, u32, u32, u32, [u32; 4])> = None;
     let mut last_capture_time: Option<Instant> = None;
     let mut fps_ema: f32 = 0.0;
+    #[cfg(target_os = "windows")]
+    let mut gdi_capturer = crate::platform::WinGdiCapturer::new().ok();
 
     loop {
         let (
             target_index,
             target_id,
             target_name,
+            target_preview_size,
+            target_crop,
             interval,
             need_refresh,
             force_capture,
@@ -405,6 +490,8 @@ fn capture_loop(
                 ctrl.target_index,
                 ctrl.target_id,
                 ctrl.target_name.clone(),
+                ctrl.target_preview_size,
+                ctrl.target_crop,
                 ctrl.interval,
                 need_refresh,
                 force_capture,
@@ -414,6 +501,8 @@ fn capture_loop(
         if was_paused {
             last_capture_time = None;
         }
+        #[cfg(not(target_os = "windows"))]
+        let _ = (target_preview_size, target_crop);
 
         let tick_start = Instant::now();
 
@@ -460,101 +549,177 @@ fn capture_loop(
         );
         let mut active_info = monitor_infos[active_idx].clone();
 
-        let capture_result = monitors[active_idx].capture_image();
-        let image = match capture_result {
-            Ok(img) => Ok(img),
-            Err(first_err) => {
-                // Monitor may have been unplugged or re-indexed; re-enumerate once.
-                match read_monitors() {
-                    Ok((new_raw, new_infos)) if !new_infos.is_empty() => {
-                        let prev_id = active_info.id;
-                        monitors = new_raw;
-                        monitor_infos = new_infos;
-                        active_idx = resolve_monitor_index(
-                            &monitor_infos,
-                            Some(prev_id),
-                            target_name.as_deref(),
-                            0,
-                        );
-                        active_info = monitor_infos[active_idx].clone();
-
-                        let switched = active_info.id != prev_id;
-                        {
-                            let mut snap = snapshot.lock();
-                            snap.set_monitors(monitor_infos.clone());
-                            snap.set_active_index(active_idx);
-                            if switched {
-                                snap.set_notice(format!(
-                                    "Monitor disconnected — switched to Screen {}",
-                                    active_idx + 1
-                                ));
-                            }
-                        }
-
-                        if switched {
-                            let (lock, _) = &*control;
-                            let mut ctrl = lock.lock();
-                            ctrl.target_index = active_idx;
-                            ctrl.target_id = Some(active_info.id);
-                            ctrl.target_name = Some(active_info.name.clone());
-                        }
-
-                        monitors[active_idx]
-                            .capture_image()
-                            .map_err(|e| format_capture_error(&e.to_string()))
+        #[cfg(target_os = "windows")]
+        let handled_fast_path = if active_info.width > 0
+            && active_info.height > 0
+            && let Some(capturer) = gdi_capturer.as_mut()
+        {
+            let (rel_x, rel_y, crop_w, crop_h) =
+                target_crop.to_pixel_rect(active_info.width, active_info.height);
+            let (dst_w, dst_h) = fit_capture_size(
+                crop_w,
+                crop_h,
+                target_preview_size[0],
+                target_preview_size[1],
+            );
+            match capturer.capture_region(
+                active_info.x + rel_x,
+                active_info.y + rel_y,
+                crop_w,
+                crop_h,
+                dst_w,
+                dst_h,
+            ) {
+                Ok(bgra) => {
+                    let now = Instant::now();
+                    if let Some(prev) = last_capture_time {
+                        fps_ema = update_fps_ema(fps_ema, now.duration_since(prev).as_secs_f32());
                     }
-                    Ok(_) => Err("No monitors detected.".to_string()),
-                    Err(_) => Err(format_capture_error(&first_err.to_string())),
-                }
-            }
-        };
+                    last_capture_time = Some(now);
+                    actual_fps_bits.store(fps_ema.to_bits(), Ordering::Relaxed);
 
-        match image {
-            Ok(rgba_img) => {
-                let now = Instant::now();
-                if let Some(prev) = last_capture_time {
-                    fps_ema = update_fps_ema(fps_ema, now.duration_since(prev).as_secs_f32());
-                }
-                last_capture_time = Some(now);
-                actual_fps_bits.store(fps_ema.to_bits(), Ordering::Relaxed);
-
-                let width = rgba_img.width();
-                let height = rgba_img.height();
-                let rgba = rgba_img.into_raw();
-                let hash = frame_hash(&rgba, width, height);
-                let key = (hash, width, height, active_info.id);
-
-                let unchanged = !force_capture && last_hash == Some(key);
-                if unchanged {
-                    let mut snap = snapshot.lock();
-                    snap.set_active_index(active_idx);
-                    snap.set_error(None);
-                } else {
-                    last_hash = Some(key);
-
-                    let color_image = rgba_to_color_image([width as usize, height as usize], &rgba);
-                    {
+                    let hash = frame_hash(bgra, dst_w, dst_h);
+                    let key = (hash, dst_w, dst_h, active_info.id, crop_key(target_crop));
+                    let unchanged = !force_capture && last_hash == Some(key);
+                    if unchanged {
                         let mut snap = snapshot.lock();
                         snap.set_active_index(active_idx);
                         snap.set_error(None);
-                        snap.set_frame(CapturedFrame {
-                            size: [width, height],
-                            image: color_image,
-                        });
+                    } else {
+                        last_hash = Some(key);
+                        let color_image =
+                            bgra_to_color_image([dst_w as usize, dst_h as usize], bgra);
+                        {
+                            let mut snap = snapshot.lock();
+                            snap.set_active_index(active_idx);
+                            snap.set_error(None);
+                            snap.set_frame(CapturedFrame {
+                                source_size: [active_info.width, active_info.height],
+                                captured_crop: target_crop,
+                                image: color_image,
+                            });
+                        }
+                        // Non-zero delay triggers a single immediate repaint instead of egui's
+                        // 2-frame double-repaint on `Duration::ZERO`, halving GPU/WARP work.
+                        repaint_ctx.request_repaint_after(Duration::from_nanos(1));
+                    }
+                    true
+                }
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+        #[cfg(not(target_os = "windows"))]
+        let handled_fast_path = false;
+
+        if !handled_fast_path {
+            let capture_result = monitors[active_idx].capture_image();
+            let image = match capture_result {
+                Ok(img) => Ok(img),
+                Err(first_err) => {
+                    // Monitor may have been unplugged or re-indexed; re-enumerate once.
+                    match read_monitors() {
+                        Ok((new_raw, new_infos)) if !new_infos.is_empty() => {
+                            let prev_id = active_info.id;
+                            monitors = new_raw;
+                            monitor_infos = new_infos;
+                            active_idx = resolve_monitor_index(
+                                &monitor_infos,
+                                Some(prev_id),
+                                target_name.as_deref(),
+                                0,
+                            );
+                            active_info = monitor_infos[active_idx].clone();
+
+                            let switched = active_info.id != prev_id;
+                            {
+                                let mut snap = snapshot.lock();
+                                snap.set_monitors(monitor_infos.clone());
+                                snap.set_active_index(active_idx);
+                                if switched {
+                                    snap.set_notice(format!(
+                                        "Monitor disconnected — switched to Screen {}",
+                                        active_idx + 1
+                                    ));
+                                }
+                            }
+
+                            if switched {
+                                let (lock, _) = &*control;
+                                let mut ctrl = lock.lock();
+                                ctrl.target_index = active_idx;
+                                ctrl.target_id = Some(active_info.id);
+                                ctrl.target_name = Some(active_info.name.clone());
+                            }
+
+                            monitors[active_idx]
+                                .capture_image()
+                                .map_err(|e| format_capture_error(&e.to_string()))
+                        }
+                        Ok(_) => Err("No monitors detected.".to_string()),
+                        Err(_) => Err(format_capture_error(&first_err.to_string())),
+                    }
+                }
+            };
+
+            match image {
+                Ok(rgba_img) => {
+                    let now = Instant::now();
+                    if let Some(prev) = last_capture_time {
+                        fps_ema = update_fps_ema(fps_ema, now.duration_since(prev).as_secs_f32());
+                    }
+                    last_capture_time = Some(now);
+                    actual_fps_bits.store(fps_ema.to_bits(), Ordering::Relaxed);
+
+                    let width = rgba_img.width();
+                    let height = rgba_img.height();
+                    let rgba = rgba_img.into_raw();
+                    let hash = frame_hash(&rgba, width, height);
+                    let key = (
+                        hash,
+                        width,
+                        height,
+                        active_info.id,
+                        crop_key(CropRect::full()),
+                    );
+
+                    let unchanged = !force_capture && last_hash == Some(key);
+                    if unchanged {
+                        let mut snap = snapshot.lock();
+                        snap.set_active_index(active_idx);
+                        snap.set_error(None);
+                    } else {
+                        last_hash = Some(key);
+
+                        let color_image =
+                            rgba_to_color_image([width as usize, height as usize], &rgba);
+                        {
+                            let mut snap = snapshot.lock();
+                            snap.set_active_index(active_idx);
+                            snap.set_error(None);
+                            snap.set_frame(CapturedFrame {
+                                source_size: [width, height],
+                                captured_crop: CropRect::full(),
+                                image: color_image,
+                            });
+                        }
+                        // Non-zero delay triggers a single immediate repaint instead of egui's
+                        // 2-frame double-repaint on `Duration::ZERO`, halving GPU/WARP work.
+                        repaint_ctx.request_repaint_after(Duration::from_nanos(1));
+                    }
+                }
+                Err(err) => {
+                    {
+                        let mut snap = snapshot.lock();
+                        snap.set_active_index(active_idx);
+                        snap.set_error(Some(err));
                     }
                     repaint_ctx.request_repaint();
+                    last_capture_time = None;
+                    wait_for_next(&control, Duration::from_millis(500));
+                    continue;
                 }
-            }
-            Err(err) => {
-                {
-                    let mut snap = snapshot.lock();
-                    snap.set_active_index(active_idx);
-                    snap.set_error(Some(err));
-                }
-                repaint_ctx.request_repaint();
-                last_capture_time = None;
-                wait_for_next(&control, Duration::from_millis(500));
-                continue;
             }
         }
 
@@ -588,6 +753,7 @@ mod tests {
                 height: 1080,
                 x: 0,
                 y: 0,
+                scale_factor_milli: 1000,
                 is_primary: true,
             },
             MonitorInfo {
@@ -597,6 +763,7 @@ mod tests {
                 height: 1440,
                 x: 1920,
                 y: 0,
+                scale_factor_milli: 1000,
                 is_primary: false,
             },
         ]
@@ -658,5 +825,24 @@ mod tests {
 
         let ignored = update_fps_ema(smoothed, 0.0005);
         assert_eq!(ignored, smoothed);
+    }
+
+    #[test]
+    fn bgra_to_color_image_swaps_channels_and_sets_opaque_alpha() {
+        let bgra = [30, 20, 10, 0, 100, 150, 200, 128];
+        let image = bgra_to_color_image([2, 1], &bgra);
+        assert_eq!(image.resolution(), [2, 1]);
+        assert_eq!(image.pixels()[0].to_array(), [10, 20, 30, 255]);
+        assert_eq!(image.pixels()[1].to_array(), [200, 150, 100, 255]);
+    }
+
+    #[test]
+    fn fit_capture_size_downscales_preserving_aspect_and_never_upscales() {
+        // 3486x2184 into 1162x728 -> exact 3x downscale.
+        assert_eq!(fit_capture_size(3486, 2184, 1162, 728), (1162, 728));
+        // Wider target box is constrained by height.
+        assert_eq!(fit_capture_size(1920, 1080, 1200, 360), (640, 360));
+        // Larger target box never upscales source.
+        assert_eq!(fit_capture_size(800, 600, 1600, 1200), (800, 600));
     }
 }
