@@ -609,12 +609,16 @@ impl ScreenMonitorApp {
         if let Some(err) = update.last_error {
             self.last_error = err;
         }
-        self.actual_fps = update.actual_fps;
 
         if let Some(frame) = update.latest_frame {
             self.frame_size = frame.size;
+            let expected_res = [frame.size[0] as usize, frame.size[1] as usize];
             if let Some(tex) = &mut self.texture {
-                tex.set(frame.image, egui::TextureOptions::LINEAR);
+                if tex.resolution() == expected_res {
+                    tex.set_partial([0, 0], frame.image, egui::TextureOptions::LINEAR);
+                } else {
+                    tex.set(frame.image, egui::TextureOptions::LINEAR);
+                }
             } else {
                 self.texture = Some(ctx.load_texture(
                     "screen_preview",
@@ -798,6 +802,7 @@ impl eframe::App for ScreenMonitorApp {
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
         self.worker.set_paused(minimized);
         self.refresh_capture_snapshot(ctx);
+        self.actual_fps = self.worker.actual_fps();
         self.handle_keyboard(ctx);
         self.track_window_geometry(ctx);
         self.maybe_snap_aspect_ratio(ctx);

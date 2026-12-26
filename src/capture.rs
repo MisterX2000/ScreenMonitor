@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -43,7 +44,6 @@ pub struct CaptureUpdate {
     pub latest_frame: Option<CapturedFrame>,
     pub last_error: Option<Option<String>>,
     pub status_notice: Option<String>,
-    pub actual_fps: f32,
 }
 
 #[derive(Default)]
@@ -53,7 +53,6 @@ struct CaptureSnapshot {
     latest_frame: Option<CapturedFrame>,
     last_error: Option<String>,
     status_notice: Option<String>,
-    actual_fps: f32,
     dirty: bool,
     monitors_dirty: bool,
     error_dirty: bool,
@@ -88,9 +87,8 @@ impl CaptureSnapshot {
         self.dirty = true;
     }
 
-    fn set_frame(&mut self, frame: CapturedFrame, fps: f32) {
+    fn set_frame(&mut self, frame: CapturedFrame) {
         self.latest_frame = Some(frame);
-        self.actual_fps = fps;
         self.dirty = true;
     }
 }
@@ -114,6 +112,43 @@ pub fn frame_hash(bytes: &[u8], width: u32, height: u32) -> u64 {
     hasher.update(&height.to_le_bytes());
     hasher.update(bytes);
     hasher.digest()
+}
+
+/// Converts tightly packed opaque RGBA monitor capture bytes into an `egui::ColorImage`.
+///
+/// Screen captures from `xcap` are opaque (`a == 255`), so premultiplied and straight RGBA
+/// are identical; using `as_chunks::<4>()` lets LLVM lower this to a bulk copy instead of
+/// per-pixel alpha premultiplication.
+pub(crate) fn rgba_to_color_image(size: [usize; 2], rgba: &[u8]) -> egui::ColorImage {
+    let expected_len = size[0]
+        .checked_mul(size[1])
+        .and_then(|pixels| pixels.checked_mul(4))
+        .expect("frame dimensions overflow");
+    assert_eq!(
+        expected_len,
+        rgba.len(),
+        "size: {size:?}, rgba.len(): {}",
+        rgba.len()
+    );
+    let (chunks, remainder) = rgba.as_chunks::<4>();
+    debug_assert!(remainder.is_empty());
+    let pixels = chunks
+        .iter()
+        .map(|&[r, g, b, a]| egui::Color32::from_rgba_premultiplied(r, g, b, a))
+        .collect();
+    egui::ColorImage::new(size, pixels)
+}
+
+fn update_fps_ema(current_ema: f32, dt_secs: f32) -> f32 {
+    if dt_secs <= 0.0005 {
+        return current_ema;
+    }
+    let inst_fps = 1.0 / dt_secs;
+    if current_ema == 0.0 {
+        inst_fps
+    } else {
+        current_ema * 0.8 + inst_fps * 0.2
+    }
 }
 
 /// Resolves the best matching monitor index by ID first, then name, then fallback index, else `0`.
@@ -189,6 +224,7 @@ fn format_capture_error(raw: &str) -> String {
 pub struct CaptureWorker {
     control: Arc<(Mutex<WorkerControl>, Condvar)>,
     snapshot: Arc<Mutex<CaptureSnapshot>>,
+    actual_fps_bits: Arc<AtomicU32>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -214,22 +250,34 @@ impl CaptureWorker {
             Condvar::new(),
         ));
         let snapshot = Arc::new(Mutex::new(CaptureSnapshot::default()));
+        let actual_fps_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
 
         let worker_control = Arc::clone(&control);
         let worker_snapshot = Arc::clone(&snapshot);
+        let worker_fps_bits = Arc::clone(&actual_fps_bits);
 
         let handle = thread::Builder::new()
             .name("screen-capture".to_string())
             .spawn(move || {
-                capture_loop(worker_control, worker_snapshot, repaint_ctx);
+                capture_loop(
+                    worker_control,
+                    worker_snapshot,
+                    worker_fps_bits,
+                    repaint_ctx,
+                );
             })
             .expect("failed to spawn capture thread");
 
         Self {
             control,
             snapshot,
+            actual_fps_bits,
             handle: Some(handle),
         }
+    }
+
+    pub fn actual_fps(&self) -> f32 {
+        f32::from_bits(self.actual_fps_bits.load(Ordering::Relaxed))
     }
 
     pub fn set_monitor(&self, index: usize, id: Option<u32>, name: Option<String>) {
@@ -296,7 +344,6 @@ impl CaptureWorker {
             latest_frame: snap.latest_frame.take(),
             last_error,
             status_notice: snap.status_notice.take(),
-            actual_fps: snap.actual_fps,
         })
     }
 }
@@ -318,20 +365,31 @@ impl Drop for CaptureWorker {
 fn capture_loop(
     control: Arc<(Mutex<WorkerControl>, Condvar)>,
     snapshot: Arc<Mutex<CaptureSnapshot>>,
+    actual_fps_bits: Arc<AtomicU32>,
     repaint_ctx: egui::Context,
 ) {
     let mut monitors: Vec<Monitor> = Vec::new();
     let mut monitor_infos: Vec<MonitorInfo> = Vec::new();
     let mut last_hash: Option<(u64, u32, u32, u32)> = None;
-    let mut last_frame_time: Option<Instant> = None;
+    let mut last_capture_time: Option<Instant> = None;
     let mut fps_ema: f32 = 0.0;
 
     loop {
-        let (target_index, target_id, target_name, interval, need_refresh, force_capture) = {
+        let (
+            target_index,
+            target_id,
+            target_name,
+            interval,
+            need_refresh,
+            force_capture,
+            was_paused,
+        ) = {
             let (lock, cvar) = &*control;
             let mut ctrl = lock.lock();
+            let mut was_paused = false;
 
             while ctrl.paused && !ctrl.shutdown {
+                was_paused = true;
                 cvar.wait(&mut ctrl);
             }
             if ctrl.shutdown {
@@ -350,8 +408,12 @@ fn capture_loop(
                 ctrl.interval,
                 need_refresh,
                 force_capture,
+                was_paused,
             )
         };
+        if was_paused {
+            last_capture_time = None;
+        }
 
         let tick_start = Instant::now();
 
@@ -373,6 +435,7 @@ fn capture_loop(
                 Err(err) => {
                     snapshot.lock().set_error(Some(err));
                     repaint_ctx.request_repaint();
+                    last_capture_time = None;
                     wait_for_next(&control, Duration::from_millis(500));
                     continue;
                 }
@@ -384,6 +447,7 @@ fn capture_loop(
                 .lock()
                 .set_error(Some("No monitors detected.".to_string()));
             repaint_ctx.request_repaint();
+            last_capture_time = None;
             wait_for_next(&control, Duration::from_millis(750));
             continue;
         }
@@ -447,6 +511,13 @@ fn capture_loop(
 
         match image {
             Ok(rgba_img) => {
+                let now = Instant::now();
+                if let Some(prev) = last_capture_time {
+                    fps_ema = update_fps_ema(fps_ema, now.duration_since(prev).as_secs_f32());
+                }
+                last_capture_time = Some(now);
+                actual_fps_bits.store(fps_ema.to_bits(), Ordering::Relaxed);
+
                 let width = rgba_img.width();
                 let height = rgba_img.height();
                 let rgba = rgba_img.into_raw();
@@ -461,35 +532,15 @@ fn capture_loop(
                 } else {
                     last_hash = Some(key);
 
-                    let now = Instant::now();
-                    if let Some(prev) = last_frame_time {
-                        let dt = now.duration_since(prev).as_secs_f32();
-                        if dt > 0.0005 {
-                            let inst_fps = 1.0 / dt;
-                            fps_ema = if fps_ema == 0.0 {
-                                inst_fps
-                            } else {
-                                fps_ema * 0.8 + inst_fps * 0.2
-                            };
-                        }
-                    }
-                    last_frame_time = Some(now);
-
-                    let color_image = egui::ColorImage::from_rgba_unmultiplied(
-                        [width as usize, height as usize],
-                        &rgba,
-                    );
+                    let color_image = rgba_to_color_image([width as usize, height as usize], &rgba);
                     {
                         let mut snap = snapshot.lock();
                         snap.set_active_index(active_idx);
                         snap.set_error(None);
-                        snap.set_frame(
-                            CapturedFrame {
-                                size: [width, height],
-                                image: color_image,
-                            },
-                            fps_ema,
-                        );
+                        snap.set_frame(CapturedFrame {
+                            size: [width, height],
+                            image: color_image,
+                        });
                     }
                     repaint_ctx.request_repaint();
                 }
@@ -501,6 +552,7 @@ fn capture_loop(
                     snap.set_error(Some(err));
                 }
                 repaint_ctx.request_repaint();
+                last_capture_time = None;
                 wait_for_next(&control, Duration::from_millis(500));
                 continue;
             }
@@ -578,5 +630,33 @@ mod tests {
         assert_eq!(resolve_monitor_index(&monitors, Some(99), None, 1), 1);
         assert_eq!(resolve_monitor_index(&monitors, Some(99), None, 9), 0);
         assert_eq!(resolve_monitor_index(&[], Some(10), None, 0), 0);
+    }
+
+    #[test]
+    fn rgba_to_color_image_preserves_dimensions_and_pixels() {
+        let rgba = [10, 20, 30, 255, 200, 150, 100, 255];
+        let image = rgba_to_color_image([2, 1], &rgba);
+        assert_eq!(image.resolution(), [2, 1]);
+        assert_eq!(image.pixels().len(), 2);
+        assert_eq!(image.pixels()[0].to_array(), [10, 20, 30, 255]);
+        assert_eq!(image.pixels()[1].to_array(), [200, 150, 100, 255]);
+    }
+
+    #[test]
+    #[should_panic]
+    fn rgba_to_color_image_panics_on_length_mismatch() {
+        let _ = rgba_to_color_image([2, 2], &[0u8; 12]);
+    }
+
+    #[test]
+    fn fps_ema_initializes_smooths_and_ignores_tiny_dt() {
+        let first = update_fps_ema(0.0, 0.1);
+        assert!((first - 10.0).abs() < 1e-4);
+
+        let smoothed = update_fps_ema(first, 0.05);
+        assert!((smoothed - 12.0).abs() < 1e-4);
+
+        let ignored = update_fps_ema(smoothed, 0.0005);
+        assert_eq!(ignored, smoothed);
     }
 }
