@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0-rc.6] - 2026-12-26
+
 ### Changed
 - Optimized Windows screen capture with a persistent reusable GDI `DIBSection` and preview-sized crop/downscale before hashing and GPU texture upload, eliminating per-frame full-resolution allocations.
 - Eliminated `egui`'s double-repaint on newly captured frames by using a single immediate repaint trigger, halving GPU rendering overhead across all platforms.
@@ -78,7 +80,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed legacy C# WinForms project and Azure Pipelines configuration.
 
 <!-- next-url -->
-[Unreleased]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.5...HEAD
+[Unreleased]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.6...HEAD
+[2.0.0-rc.6]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.5...v2.0.0-rc.6
 [2.0.0-rc.5]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.4...v2.0.0-rc.5
 [2.0.0-rc.4]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.3...v2.0.0-rc.4
 [2.0.0-rc.3]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.2...v2.0.0-rc.3
