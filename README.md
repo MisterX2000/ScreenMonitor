@@ -80,8 +80,20 @@ cargo run --release
 
 ## Development
 
+Common tasks are wrapped in [`justfile`](justfile) (via [`just`](https://github.com/casey/just)):
+
 ```bash
-cargo fmt --check
+just check     # Format check, Clippy (-D warnings), and tests
+just fix       # Auto-fix Clippy lints and format code
+just dev       # Run in debug mode (forwards CLI args)
+just prod      # Run in release mode (forwards CLI args)
+just audit     # Run cargo-audit (optional)
+```
+
+Without `just`, run the built-in checks directly:
+
+```bash
+cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 ```
@@ -93,9 +105,9 @@ Bundles are configured via [`cargo-packager`](https://docs.crabnebula.dev/packag
 ```bash
 cargo install cargo-packager --locked
 # macOS (.dmg with .app bundle)
-cargo packager --release --formats dmg
+just package-dmg      # or: cargo packager --release --formats dmg
 # Linux (.AppImage)
-cargo packager --release --formats appimage
+just package-appimage # or: cargo packager --release --formats appimage
 ```
 
 On Windows, the standalone portable binary is produced directly at `target/release/screenmonitor.exe` (with `assets/icon.ico` embedded).
@@ -108,5 +120,6 @@ With [`cargo-release`](https://github.com/crate-ci/cargo-release) (configured in
 
 ```bash
 cargo install cargo-release
-cargo release patch --execute   # or minor / major
+just bump patch                 # or minor / major
+# or: cargo release patch --execute
 ```
