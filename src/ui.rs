@@ -183,6 +183,20 @@ pub(crate) fn render_status_bar(
                     }
                 }
 
+                if app.config.lock_aspect_ratio {
+                    let aspect_resp = ui
+                        .add(
+                            egui::Label::new(
+                                egui::RichText::new("Aspect").size(12.0).color(accent),
+                            )
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text("Aspect ratio locked — click or press A to unlock");
+                    if aspect_resp.clicked() {
+                        app.toggle_aspect_lock(&ctx);
+                    }
+                }
+
                 if app.config.opacity < MAX_OPACITY - 0.005 {
                     let op_resp = ui
                         .add(
@@ -287,8 +301,7 @@ fn render_context_menu(app: &mut ScreenMonitorApp, ui: &mut egui::Ui, ctx: &egui
                 .selectable_label(selected, format!("Scale {:.1}", preset))
                 .clicked()
             {
-                let delta = preset - app.config.scale;
-                app.adjust_scale(ctx, delta);
+                app.set_scale(ctx, preset);
                 ui.close();
             }
         }
@@ -327,6 +340,14 @@ fn render_context_menu(app: &mut ScreenMonitorApp, ui: &mut egui::Ui, ctx: &egui
     let mut borderless = app.config.borderless;
     if ui.checkbox(&mut borderless, "Borderless PiP (B)").clicked() {
         app.toggle_borderless(ctx);
+        ui.close();
+    }
+    let mut lock_aspect = app.config.lock_aspect_ratio;
+    if ui
+        .checkbox(&mut lock_aspect, "Lock Aspect Ratio (A)")
+        .clicked()
+    {
+        app.toggle_aspect_lock(ctx);
         ui.close();
     }
     let mut click_through = app.click_through;
@@ -665,6 +686,7 @@ pub(crate) fn render_help_overlay(
                         ("PgUp / PgDn", "Slower / faster refresh rate"),
                         ("T", "Toggle TopMost"),
                         ("B", "Toggle borderless PiP"),
+                        ("A", "Toggle aspect ratio lock"),
                         ("X", "Toggle click-through (re-focus to exit)"),
                         ("[ / ]", "Decrease / increase opacity"),
                         ("C / Shift+Drag", "Select crop region"),

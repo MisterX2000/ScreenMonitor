@@ -11,6 +11,7 @@ use crate::crop::CropRect;
 use crate::ui;
 
 const CONFIG_DEBOUNCE: Duration = Duration::from_millis(500);
+const ASPECT_SNAP_DEBOUNCE: Duration = Duration::from_millis(150);
 const MIN_WINDOW_SIZE: Vec2 = Vec2::new(160.0, 100.0);
 const RESET_SHORTCUT: KeyboardShortcut =
     KeyboardShortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::R);
@@ -27,6 +28,7 @@ enum ShortcutAction {
     FasterRate,
     ToggleTopMost,
     ToggleBorderless,
+    ToggleAspectLock,
     ToggleClickThrough,
     ToggleCropMode,
     RefreshMonitors,
@@ -89,6 +91,9 @@ fn read_shortcut_actions(ctx: &egui::Context) -> Vec<ShortcutAction> {
         if no_cmd_mods && i.key_pressed(Key::B) {
             actions.push(ShortcutAction::ToggleBorderless);
         }
+        if no_cmd_mods && i.key_pressed(Key::A) {
+            actions.push(ShortcutAction::ToggleAspectLock);
+        }
         if no_cmd_mods && i.key_pressed(Key::X) {
             actions.push(ShortcutAction::ToggleClickThrough);
         }
@@ -131,6 +136,8 @@ pub struct ScreenMonitorApp {
     pub(crate) crop_drag_start: Option<Pos2>,
     pub(crate) crop_drag_current: Option<Pos2>,
     last_window_rect: Option<(Option<Pos2>, Vec2)>,
+    expected_inner_size: Option<Vec2>,
+    pending_aspect_snap: Option<(Instant, Vec2, Option<Vec2>)>,
     did_initial_title: bool,
     #[cfg(target_os = "macos")]
     last_applied_macos_opacity: Option<f32>,
@@ -167,6 +174,8 @@ impl ScreenMonitorApp {
             crop_drag_start: None,
             crop_drag_current: None,
             last_window_rect: None,
+            expected_inner_size: None,
+            pending_aspect_snap: None,
             did_initial_title: false,
             #[cfg(target_os = "macos")]
             last_applied_macos_opacity: None,
@@ -225,6 +234,8 @@ impl ScreenMonitorApp {
         self.config_dirty_since = None;
         self.suppress_geometry_dirty = true;
         self.last_window_rect = None;
+        self.expected_inner_size = None;
+        self.pending_aspect_snap = None;
         self.crop_mode = false;
         self.crop_drag_start = None;
         self.crop_drag_current = None;
@@ -309,20 +320,62 @@ impl ScreenMonitorApp {
         (self.frame_size[0].max(1), self.frame_size[1].max(1))
     }
 
-    pub(crate) fn apply_scale_resize(&mut self, ctx: &egui::Context) {
-        let (raw_w, raw_h) = self.active_dimensions();
-        let crop = self.current_crop();
-        let (eff_w, eff_h) = crop.pixel_size(raw_w, raw_h);
-        let bar_h = if self.config.borderless {
+    fn has_real_dimensions(&self) -> bool {
+        !self.monitors.is_empty() || self.texture.is_some()
+    }
+
+    fn status_bar_height(&self) -> f32 {
+        if self.config.borderless {
             0.0
         } else {
             ui::STATUS_BAR_HEIGHT
-        };
-        let target_w = (eff_w / self.config.scale).max(MIN_WINDOW_SIZE.x);
-        let target_h = (eff_h / self.config.scale + bar_h).max(MIN_WINDOW_SIZE.y);
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(
-            target_w, target_h,
-        )));
+        }
+    }
+
+    fn active_crop_pixel_size(&self) -> (f32, f32) {
+        let (raw_w, raw_h) = self.active_dimensions();
+        self.current_crop().pixel_size(raw_w, raw_h)
+    }
+
+    fn active_aspect_ratio(&self) -> f32 {
+        let (raw_w, raw_h) = self.active_dimensions();
+        self.current_crop().aspect_ratio(raw_w, raw_h)
+    }
+
+    fn sync_scale_from_size(&mut self, inner_size: Vec2) {
+        if !self.has_real_dimensions() {
+            return;
+        }
+        let (eff_w, eff_h) = self.active_crop_pixel_size();
+        self.config.scale =
+            compute_effective_scale(eff_w, eff_h, inner_size, self.status_bar_height());
+    }
+
+    fn send_inner_size(&mut self, ctx: &egui::Context, size: Vec2) {
+        self.expected_inner_size = Some(size);
+        self.pending_aspect_snap = None;
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+    }
+
+    fn current_inner_size(&self, ctx: &egui::Context) -> Option<Vec2> {
+        ctx.input(|i| i.viewport().inner_rect)
+            .map(|r| r.size())
+            .or_else(|| self.last_window_rect.map(|(_, s)| s))
+            .or_else(|| self.config.window_size.map(Vec2::from))
+    }
+
+    pub(crate) fn apply_scale_resize(&mut self, ctx: &egui::Context) {
+        let (eff_w, eff_h) = self.active_crop_pixel_size();
+        let bar_h = self.status_bar_height();
+        let raw_target = Vec2::new(eff_w / self.config.scale, eff_h / self.config.scale + bar_h);
+        let target = snap_window_size_to_aspect(
+            raw_target,
+            None,
+            eff_w / eff_h.max(1.0),
+            bar_h,
+            MIN_WINDOW_SIZE,
+        );
+        self.send_inner_size(ctx, target);
     }
 
     pub(crate) fn select_monitor(&mut self, ctx: &egui::Context, new_idx: usize) {
@@ -359,15 +412,19 @@ impl ScreenMonitorApp {
         self.select_monitor(ctx, next);
     }
 
+    pub(crate) fn set_scale(&mut self, ctx: &egui::Context, scale: f32) {
+        let clamped = scale.clamp(MIN_SCALE, MAX_SCALE);
+        self.config.scale = clamped;
+        self.apply_scale_resize(ctx);
+        self.mark_dirty();
+        self.show_toast(ctx, format!("Scale: {:.1}", clamped));
+    }
+
     pub(crate) fn adjust_scale(&mut self, ctx: &egui::Context, delta: f32) {
         // Note: smaller scale divisor = larger window (matching original app semantics).
-        let next = ((self.config.scale + delta) * 2.0).round() / 2.0;
-        let clamped = next.clamp(MIN_SCALE, MAX_SCALE);
-        if (clamped - self.config.scale).abs() > f32::EPSILON {
-            self.config.scale = clamped;
-            self.apply_scale_resize(ctx);
-            self.mark_dirty();
-            self.show_toast(ctx, format!("Scale: {:.1}", clamped));
+        let next = step_scale(self.config.scale, delta);
+        if (next - self.config.scale).abs() > 1e-3 {
+            self.set_scale(ctx, next);
         }
     }
 
@@ -405,9 +462,32 @@ impl ScreenMonitorApp {
     }
 
     pub(crate) fn toggle_borderless(&mut self, ctx: &egui::Context) {
+        let current_size = self.current_inner_size(ctx);
         self.config.borderless = !self.config.borderless;
         ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!self.config.borderless));
-        self.apply_scale_resize(ctx);
+
+        if let Some(cur) = current_size {
+            let target_h = if self.config.borderless {
+                (cur.y - ui::STATUS_BAR_HEIGHT).max(MIN_WINDOW_SIZE.y)
+            } else {
+                cur.y + ui::STATUS_BAR_HEIGHT
+            };
+            let mut target = Vec2::new(cur.x.max(MIN_WINDOW_SIZE.x), target_h);
+            if self.config.lock_aspect_ratio && self.has_real_dimensions() {
+                target = snap_window_size_to_aspect(
+                    target,
+                    None,
+                    self.active_aspect_ratio(),
+                    self.status_bar_height(),
+                    MIN_WINDOW_SIZE,
+                );
+            }
+            self.send_inner_size(ctx, target);
+            self.sync_scale_from_size(target);
+        } else {
+            self.apply_scale_resize(ctx);
+        }
+
         self.mark_dirty();
         self.show_toast(
             ctx,
@@ -415,6 +495,38 @@ impl ScreenMonitorApp {
                 "Borderless PiP ON (drag to move, B to exit)"
             } else {
                 "Borderless PiP OFF"
+            },
+        );
+    }
+
+    pub(crate) fn toggle_aspect_lock(&mut self, ctx: &egui::Context) {
+        self.config.lock_aspect_ratio = !self.config.lock_aspect_ratio;
+        if self.config.lock_aspect_ratio {
+            if self.has_real_dimensions()
+                && let Some(cur) = self.current_inner_size(ctx)
+            {
+                let snapped = snap_window_size_to_aspect(
+                    cur,
+                    None,
+                    self.active_aspect_ratio(),
+                    self.status_bar_height(),
+                    MIN_WINDOW_SIZE,
+                );
+                if (snapped - cur).length_sq() > 2.0 {
+                    self.send_inner_size(ctx, snapped);
+                    self.sync_scale_from_size(snapped);
+                }
+            }
+        } else {
+            self.pending_aspect_snap = None;
+        }
+        self.mark_dirty();
+        self.show_toast(
+            ctx,
+            if self.config.lock_aspect_ratio {
+                "Aspect ratio lock ON"
+            } else {
+                "Aspect ratio lock OFF"
             },
         );
     }
@@ -535,6 +647,8 @@ impl ScreenMonitorApp {
             return;
         }
         let current = (pos, size);
+        let prev_size = self.last_window_rect.map(|(_, s)| s);
+        let size_changed = prev_size.is_some_and(|ps| (size - ps).length_sq() > 1.0);
         let changed = match self.last_window_rect {
             None => true,
             Some((prev_pos, prev_size)) => {
@@ -551,9 +665,61 @@ impl ScreenMonitorApp {
                 self.config.window_pos = Some([p.x, p.y]);
             }
             self.config.window_size = Some([size.x, size.y]);
+
+            let matched_expected = self
+                .expected_inner_size
+                .is_some_and(|exp| (size - exp).length_sq() <= 4.0);
+            if matched_expected {
+                self.expected_inner_size = None;
+            } else if size_changed && !self.suppress_geometry_dirty {
+                self.sync_scale_from_size(size);
+                if self.config.lock_aspect_ratio && self.has_real_dimensions() {
+                    let anchor = self
+                        .pending_aspect_snap
+                        .map(|(_, _, a)| a)
+                        .unwrap_or(prev_size);
+                    self.pending_aspect_snap = Some((Instant::now(), size, anchor));
+                    ctx.request_repaint_after(ASPECT_SNAP_DEBOUNCE);
+                }
+            }
+
             if self.suppress_geometry_dirty {
                 self.suppress_geometry_dirty = false;
             } else {
+                self.mark_dirty();
+            }
+        }
+    }
+
+    fn maybe_snap_aspect_ratio(&mut self, ctx: &egui::Context) {
+        if !self.config.lock_aspect_ratio {
+            self.pending_aspect_snap = None;
+            return;
+        }
+        let Some((since, cur_size, anchor)) = self.pending_aspect_snap else {
+            return;
+        };
+        if ctx.input(|i| i.pointer.any_down()) {
+            ctx.request_repaint_after(Duration::from_millis(50));
+            return;
+        }
+        let elapsed = since.elapsed();
+        if elapsed < ASPECT_SNAP_DEBOUNCE {
+            ctx.request_repaint_after(ASPECT_SNAP_DEBOUNCE - elapsed);
+            return;
+        }
+        self.pending_aspect_snap = None;
+        if self.has_real_dimensions() {
+            let snapped = snap_window_size_to_aspect(
+                cur_size,
+                anchor,
+                self.active_aspect_ratio(),
+                self.status_bar_height(),
+                MIN_WINDOW_SIZE,
+            );
+            if (snapped - cur_size).length_sq() > 2.0 {
+                self.send_inner_size(ctx, snapped);
+                self.sync_scale_from_size(snapped);
                 self.mark_dirty();
             }
         }
@@ -594,6 +760,7 @@ impl ScreenMonitorApp {
                 ShortcutAction::FasterRate => self.cycle_refresh_rate(ctx, -1),
                 ShortcutAction::ToggleTopMost => self.toggle_top_most(ctx),
                 ShortcutAction::ToggleBorderless => self.toggle_borderless(ctx),
+                ShortcutAction::ToggleAspectLock => self.toggle_aspect_lock(ctx),
                 ShortcutAction::ToggleClickThrough => {
                     self.set_click_through(ctx, !self.click_through);
                 }
@@ -633,6 +800,7 @@ impl eframe::App for ScreenMonitorApp {
         self.refresh_capture_snapshot(ctx);
         self.handle_keyboard(ctx);
         self.track_window_geometry(ctx);
+        self.maybe_snap_aspect_ratio(ctx);
         self.handle_click_through_focus(ctx);
         self.maybe_save_config();
 
@@ -679,5 +847,118 @@ impl eframe::App for ScreenMonitorApp {
         if self.can_save() {
             self.config.save();
         }
+    }
+}
+
+fn compute_effective_scale(eff_w: f32, eff_h: f32, inner_size: Vec2, bar_h: f32) -> f32 {
+    let avail_w = inner_size.x.max(1.0);
+    let avail_h = (inner_size.y - bar_h).max(1.0);
+    (eff_w / avail_w)
+        .max(eff_h / avail_h)
+        .clamp(MIN_SCALE, MAX_SCALE)
+}
+
+fn step_scale(current: f32, delta: f32) -> f32 {
+    let next = if delta < 0.0 {
+        (current / SCALE_STEP - 1e-3).floor() * SCALE_STEP
+    } else if delta > 0.0 {
+        (current / SCALE_STEP + 1e-3).ceil() * SCALE_STEP
+    } else {
+        current
+    };
+    next.clamp(MIN_SCALE, MAX_SCALE)
+}
+
+fn snap_window_size_to_aspect(
+    size: Vec2,
+    anchor_size: Option<Vec2>,
+    aspect: f32,
+    bar_h: f32,
+    min_size: Vec2,
+) -> Vec2 {
+    if !aspect.is_finite() || aspect <= 0.0 {
+        return size;
+    }
+    let drive_from_height = anchor_size
+        .is_some_and(|anchor| (size.y - anchor.y).abs() > (size.x - anchor.x).abs() + 0.5);
+
+    let (mut w, mut h) = if drive_from_height {
+        let preview_h = (size.y - bar_h).max(1.0);
+        (preview_h * aspect, preview_h + bar_h)
+    } else {
+        (size.x, size.x / aspect + bar_h)
+    };
+
+    let min_w = min_size.x.max((min_size.y - bar_h).max(1.0) * aspect);
+    if w < min_w {
+        w = min_w;
+        h = w / aspect + bar_h;
+    }
+    Vec2::new(w.round(), h.round())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn effective_scale_matches_fitted_preview() {
+        // Exact 1920x1080 at scale 3.0 with 24px status bar -> 640x384.
+        let s = compute_effective_scale(1920.0, 1080.0, Vec2::new(640.0, 384.0), 24.0);
+        assert!((s - 3.0).abs() < 1e-4);
+
+        // Wider window than 16:9 stays limited by height (1080 / 360 = 3.0).
+        let s_wide = compute_effective_scale(1920.0, 1080.0, Vec2::new(960.0, 384.0), 24.0);
+        assert!((s_wide - 3.0).abs() < 1e-4);
+
+        // Clamped within [MIN_SCALE, MAX_SCALE].
+        assert_eq!(
+            compute_effective_scale(1920.0, 1080.0, Vec2::new(3000.0, 2000.0), 0.0),
+            MIN_SCALE
+        );
+        assert_eq!(
+            compute_effective_scale(1920.0, 1080.0, Vec2::new(100.0, 50.0), 0.0),
+            MAX_SCALE
+        );
+    }
+
+    #[test]
+    fn step_scale_snaps_to_half_steps() {
+        assert!((step_scale(3.0, -SCALE_STEP) - 2.5).abs() < 1e-4);
+        assert!((step_scale(3.0, SCALE_STEP) - 3.5).abs() < 1e-4);
+        assert!((step_scale(3.2, -SCALE_STEP) - 3.0).abs() < 1e-4);
+        assert!((step_scale(3.2, SCALE_STEP) - 3.5).abs() < 1e-4);
+        assert_eq!(step_scale(MIN_SCALE, -SCALE_STEP), MIN_SCALE);
+        assert_eq!(step_scale(MAX_SCALE, SCALE_STEP), MAX_SCALE);
+    }
+
+    #[test]
+    fn snap_window_size_respects_dominant_axis_and_bar() {
+        let aspect = 16.0 / 9.0;
+        let min_size = Vec2::new(160.0, 100.0);
+
+        // Dragged wider -> width drives height.
+        let horiz = snap_window_size_to_aspect(
+            Vec2::new(800.0, 384.0),
+            Some(Vec2::new(640.0, 384.0)),
+            aspect,
+            24.0,
+            min_size,
+        );
+        assert_eq!(horiz, Vec2::new(800.0, 474.0));
+
+        // Dragged taller -> height drives width (borderless bar_h = 0).
+        let vert = snap_window_size_to_aspect(
+            Vec2::new(640.0, 540.0),
+            Some(Vec2::new(640.0, 360.0)),
+            aspect,
+            0.0,
+            min_size,
+        );
+        assert_eq!(vert, Vec2::new(960.0, 540.0));
+
+        // Below minimum size -> clamps while keeping exact aspect.
+        let tiny = snap_window_size_to_aspect(Vec2::new(80.0, 80.0), None, aspect, 24.0, min_size);
+        assert_eq!(tiny, Vec2::new(160.0, 114.0));
     }
 }

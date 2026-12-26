@@ -117,6 +117,7 @@ pub struct AppConfig {
     pub refresh_index: usize,
     pub top_most: bool,
     pub borderless: bool,
+    pub lock_aspect_ratio: bool,
     pub opacity: f32,
     pub window_pos: Option<[f32; 2]>,
     pub window_size: Option<[f32; 2]>,
@@ -134,6 +135,7 @@ impl Default for AppConfig {
             refresh_index: DEFAULT_REFRESH_INDEX,
             top_most: false,
             borderless: false,
+            lock_aspect_ratio: false,
             opacity: MAX_OPACITY,
             window_pos: None,
             window_size: None,
@@ -276,6 +278,7 @@ mod tests {
             refresh_index: 2,
             top_most: true,
             borderless: true,
+            lock_aspect_ratio: true,
             opacity: 0.75,
             window_pos: Some([120.0, 80.0]),
             window_size: Some([640.0, 384.0]),
@@ -300,6 +303,7 @@ mod tests {
         assert_eq!(decoded.refresh_index, DEFAULT_REFRESH_INDEX);
         assert_eq!(decoded.opacity, MAX_OPACITY);
         assert!(!decoded.borderless);
+        assert!(!decoded.lock_aspect_ratio);
     }
 
     #[test]

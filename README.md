@@ -6,7 +6,8 @@ A lightweight, cross-platform screen monitor and Picture-in-Picture preview util
 
 - **Minimal UI**: Live aspect-preserved display preview with a slim clickable bottom status bar and a clickable version link to GitHub Releases.
 - **Automatic Light/Dark mode**: Follows the native OS theme automatically on Windows, macOS, and Linux.
-- **Borderless PiP mode**: Press `B` to toggle frameless mode — drag anywhere to move, drag edges/corners to resize, hover near the bottom for a quick status pill.
+- **Borderless PiP mode**: Press `B` to toggle frameless mode — drag anywhere to move, drag edges/corners to resize, hover near the bottom for a quick status pill. Preserves the current window size across toggles, and `Scale` updates dynamically as you resize.
+- **Optional aspect ratio lock**: Disabled by default; press `A` (or toggle in the right-click menu) to snap the window to exact zero-border screen proportions after resizing.
 - **Region cropping**: `Shift+Drag` (or press `C`) to zoom into any region of a display via GPU UV cropping; `Esc` or double-click to reset.
 - **Opacity & click-through**: Adjust true window transparency (`[` / `]`, 15%–100%) and toggle mouse pass-through (`X`). Re-focus the window via `Alt+Tab` / `Cmd+Tab` / Taskbar / Dock to automatically exit click-through mode.
 - **Smart power saving**: Dedicated background capture thread, reused GPU texture, automatic pause when minimized/hidden, and fast frame hashing to skip unchanged GPU uploads.
@@ -24,6 +25,7 @@ A lightweight, cross-platform screen monitor and Picture-in-Picture preview util
 | `PageDown` | Faster refresh rate |
 | `T` | Toggle TopMost |
 | `B` | Toggle borderless PiP mode |
+| `A` | Toggle aspect ratio lock |
 | `X` | Toggle click-through (re-focus window to exit) |
 | `[` / `]` | Decrease / increase window opacity |
 | `C` | Toggle crop selection mode |

@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0-rc.4] - 2026-12-26
+
+### Added
+- Optional aspect ratio lock (`A`, right-click menu, clickable `Aspect` status bar badge when active, disabled by default) that snaps the window to exact zero-border proportions after resizing.
+
+### Fixed
+- Dynamically sync `scale` from manual window resizing and preserve the current preview size when toggling Borderless PiP (`B`).
+
 ## [2.0.0-rc.3] - 2026-12-26
 
 ### Fixed
@@ -52,7 +60,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed legacy C# WinForms project and Azure Pipelines configuration.
 
 <!-- next-url -->
-[Unreleased]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.3...HEAD
+[Unreleased]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.4...HEAD
+[2.0.0-rc.4]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.3...v2.0.0-rc.4
 [2.0.0-rc.3]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.2...v2.0.0-rc.3
 [2.0.0-rc.2]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.1...v2.0.0-rc.2
 [2.0.0-rc.1]: https://github.com/MisterX2000/ScreenMonitor/compare/v0.4...v2.0.0-rc.1
