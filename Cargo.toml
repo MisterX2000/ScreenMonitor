@@ -1,18 +1,24 @@
 [package]
 name = "screenmonitor"
 version = "2.0.0-rc.1"
-edition = "2021"
+edition = "2024"
+rust-version = "1.95"
 description = "Lightweight cross-platform screen monitor and Picture-in-Picture preview utility"
 license = "MIT"
 repository = "https://github.com/MisterX2000/ScreenMonitor"
 
 [dependencies]
-eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "links", "x11", "wayland"] }
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "links"] }
 xcap = "0.11"
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 directories = "6"
-image = { version = "0.25", default-features = false, features = ["png"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+parking_lot = "0.12"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+eframe = { version = "0.38", default-features = false, features = ["x11", "wayland"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 raw-window-handle = "0.6"

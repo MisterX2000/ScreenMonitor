@@ -1,14 +1,71 @@
 use std::fs;
 use std::path::PathBuf;
+use std::time::Duration;
 
+use clap::{CommandFactory, FromArgMatches, Parser};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
 use crate::crop::CropRect;
 
-/// Supported refresh interval presets in milliseconds (fastest to slowest).
-pub const REFRESH_INTERVALS_MS: &[u64] = &[16, 33, 50, 100, 250, 500, 1000, 2500, 5000];
-pub const DEFAULT_REFRESH_INDEX: usize = 3; // 100 ms
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RefreshPreset {
+    pub interval: Duration,
+    /// Compact label for the status bar, PiP hover pill, and toasts.
+    pub label: &'static str,
+    /// Detailed label for the right-click context menu.
+    pub menu_label: &'static str,
+}
+
+/// Supported refresh rate presets (fastest to slowest).
+pub const REFRESH_PRESETS: &[RefreshPreset] = &[
+    RefreshPreset {
+        interval: Duration::from_micros(16_667),
+        label: "60 fps",
+        menu_label: "60 fps (16.7ms)",
+    },
+    RefreshPreset {
+        interval: Duration::from_micros(33_333),
+        label: "30 fps",
+        menu_label: "30 fps (33.3ms)",
+    },
+    RefreshPreset {
+        interval: Duration::from_millis(50),
+        label: "20 fps",
+        menu_label: "20 fps (50ms)",
+    },
+    RefreshPreset {
+        interval: Duration::from_millis(100),
+        label: "10 fps",
+        menu_label: "10 fps (100ms)",
+    },
+    RefreshPreset {
+        interval: Duration::from_millis(250),
+        label: "4 fps",
+        menu_label: "4 fps (250ms)",
+    },
+    RefreshPreset {
+        interval: Duration::from_millis(500),
+        label: "2 fps",
+        menu_label: "2 fps (500ms)",
+    },
+    RefreshPreset {
+        interval: Duration::from_secs(1),
+        label: "1 fps",
+        menu_label: "1 fps (1s)",
+    },
+    RefreshPreset {
+        interval: Duration::from_millis(2500),
+        label: "2.5s",
+        menu_label: "Every 2.5s",
+    },
+    RefreshPreset {
+        interval: Duration::from_secs(5),
+        label: "5s",
+        menu_label: "Every 5s",
+    },
+];
+pub const DEFAULT_REFRESH_INDEX: usize = 3; // 10 fps (100 ms)
 
 pub const MIN_SCALE: f32 = 1.0;
 pub const MAX_SCALE: f32 = 10.0;
@@ -19,41 +76,31 @@ pub const MIN_OPACITY: f32 = 0.15;
 pub const MAX_OPACITY: f32 = 1.0;
 pub const OPACITY_STEP: f32 = 0.1;
 
-/// Formats a refresh interval in milliseconds for compact status-bar display.
-pub fn format_rate(ms: u64) -> String {
-    if ms < 1000 {
-        format!("{ms}ms")
-    } else if ms % 1000 == 0 {
-        format!("{}s", ms / 1000)
-    } else {
-        format!("{:.1}s", ms as f32 / 1000.0)
-    }
-}
-
 /// Command-line options controlling startup persistence behavior.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Parser)]
+#[command(name = "screenmonitor", version, about)]
 pub struct CliOptions {
+    /// Do not load or save setting changes for this session
+    #[arg(long)]
     pub no_save: bool,
+
+    /// Delete saved settings and launch with defaults
+    #[arg(long)]
     pub reset: bool,
-    pub show_help: bool,
 }
 
-/// Parses supported CLI flags (`--no-save`, `--reset`, `-h`/`--help`).
-pub fn parse_cli_args<I, S>(args: I) -> CliOptions
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let mut opts = CliOptions::default();
-    for arg in args {
-        match arg.as_ref() {
-            "--no-save" => opts.no_save = true,
-            "--reset" => opts.reset = true,
-            "-h" | "--help" => opts.show_help = true,
-            _ => {}
-        }
+impl CliOptions {
+    pub fn command_with_config_help() -> clap::Command {
+        let config_path = AppConfig::config_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "<unavailable>".to_string());
+        Self::command().after_help(format!("Config file:\n  {config_path}"))
     }
-    opts
+
+    pub fn parse_with_config_help() -> Self {
+        let matches = Self::command_with_config_help().get_matches();
+        Self::from_arg_matches(&matches).unwrap_or_else(|e| e.exit())
+    }
 }
 
 /// Persistent application settings stored as TOML.
@@ -96,11 +143,15 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
-    pub fn refresh_interval_ms(&self) -> u64 {
+    pub fn refresh_preset(&self) -> RefreshPreset {
         let idx = self
             .refresh_index
-            .min(REFRESH_INTERVALS_MS.len().saturating_sub(1));
-        REFRESH_INTERVALS_MS[idx]
+            .min(REFRESH_PRESETS.len().saturating_sub(1));
+        REFRESH_PRESETS[idx]
+    }
+
+    pub fn refresh_interval(&self) -> Duration {
+        self.refresh_preset().interval
     }
 
     pub fn sanitized(mut self) -> Self {
@@ -109,7 +160,7 @@ impl AppConfig {
         }
         self.scale = self.scale.clamp(MIN_SCALE, MAX_SCALE);
 
-        if self.refresh_index >= REFRESH_INTERVALS_MS.len() {
+        if self.refresh_index >= REFRESH_PRESETS.len() {
             self.refresh_index = DEFAULT_REFRESH_INDEX;
         }
 
@@ -123,15 +174,15 @@ impl AppConfig {
             .and_then(CropRect::sanitized)
             .filter(|c| !c.is_full());
 
-        if let Some([x, y]) = self.window_pos {
-            if !x.is_finite() || !y.is_finite() {
-                self.window_pos = None;
-            }
+        if let Some([x, y]) = self.window_pos
+            && (!x.is_finite() || !y.is_finite())
+        {
+            self.window_pos = None;
         }
-        if let Some([w, h]) = self.window_size {
-            if !w.is_finite() || !h.is_finite() || w < 120.0 || h < 80.0 {
-                self.window_size = None;
-            }
+        if let Some([w, h]) = self.window_size
+            && (!w.is_finite() || !h.is_finite() || w < 120.0 || h < 80.0)
+        {
+            self.window_size = None;
         }
 
         self
@@ -189,11 +240,8 @@ impl AppConfig {
 
     pub fn delete_file() {
         if let Some(path) = Self::config_path() {
-            if let Err(err) = fs::remove_file(path) {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    // Best-effort cleanup; ignore permission/IO errors.
-                }
-            }
+            // Best-effort cleanup; ignore NotFound and permission/IO errors.
+            let _ = fs::remove_file(path);
         }
     }
 }
@@ -203,13 +251,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rate_formatting() {
-        assert_eq!(format_rate(16), "16ms");
-        assert_eq!(format_rate(100), "100ms");
-        assert_eq!(format_rate(500), "500ms");
-        assert_eq!(format_rate(1000), "1s");
-        assert_eq!(format_rate(2500), "2.5s");
-        assert_eq!(format_rate(5000), "5s");
+    fn refresh_presets_cover_fps_and_seconds() {
+        assert_eq!(REFRESH_PRESETS[0].label, "60 fps");
+        assert_eq!(REFRESH_PRESETS[0].interval, Duration::from_micros(16_667));
+        assert_eq!(REFRESH_PRESETS[1].label, "30 fps");
+        assert_eq!(REFRESH_PRESETS[1].interval, Duration::from_micros(33_333));
+        assert_eq!(REFRESH_PRESETS[DEFAULT_REFRESH_INDEX].label, "10 fps");
+        assert_eq!(REFRESH_PRESETS[6].label, "1 fps");
+        assert_eq!(REFRESH_PRESETS[7].label, "2.5s");
+        assert_eq!(REFRESH_PRESETS[8].label, "5s");
+        for pair in REFRESH_PRESETS.windows(2) {
+            assert!(pair[0].interval < pair[1].interval);
+        }
     }
 
     #[test]
@@ -285,16 +338,34 @@ mod tests {
 
     #[test]
     fn cli_arg_parsing() {
-        assert_eq!(parse_cli_args::<[&str; 0], _>([]), CliOptions::default());
         assert_eq!(
-            parse_cli_args(["--no-save", "--reset"]),
+            CliOptions::try_parse_from(["screenmonitor"]).expect("default args"),
+            CliOptions::default()
+        );
+        assert_eq!(
+            CliOptions::try_parse_from(["screenmonitor", "--no-save", "--reset"])
+                .expect("valid flags"),
             CliOptions {
                 no_save: true,
                 reset: true,
-                show_help: false,
             }
         );
-        assert!(parse_cli_args(["-h"]).show_help);
-        assert!(parse_cli_args(["--help"]).show_help);
+
+        let help_err = CliOptions::try_parse_from(["screenmonitor", "--help"])
+            .expect_err("help should exit via DisplayHelp");
+        assert_eq!(help_err.kind(), clap::error::ErrorKind::DisplayHelp);
+
+        let version_err = CliOptions::try_parse_from(["screenmonitor", "--version"])
+            .expect_err("version should exit via DisplayVersion");
+        assert_eq!(version_err.kind(), clap::error::ErrorKind::DisplayVersion);
+
+        let unknown_err = CliOptions::try_parse_from(["screenmonitor", "--unknown-flag"])
+            .expect_err("unknown flag should fail");
+        assert_eq!(unknown_err.kind(), clap::error::ErrorKind::UnknownArgument);
+
+        let rendered_help = CliOptions::command_with_config_help()
+            .render_help()
+            .to_string();
+        assert!(rendered_help.contains("Config file:"));
     }
 }

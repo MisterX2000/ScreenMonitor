@@ -1,9 +1,11 @@
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use parking_lot::{Condvar, Mutex};
 use xcap::Monitor;
+use xxhash_rust::xxh3::Xxh3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorInfo {
@@ -31,62 +33,87 @@ impl MonitorInfo {
 }
 
 pub struct CapturedFrame {
-    pub width: u32,
-    pub height: u32,
-    pub rgba: Vec<u8>,
+    pub size: [u32; 2],
+    pub image: egui::ColorImage,
+}
+
+pub struct CaptureUpdate {
+    pub monitors: Option<Vec<MonitorInfo>>,
+    pub active_index: usize,
+    pub latest_frame: Option<CapturedFrame>,
+    pub last_error: Option<Option<String>>,
+    pub status_notice: Option<String>,
+    pub actual_fps: f32,
 }
 
 #[derive(Default)]
-pub struct CaptureSnapshot {
-    pub monitors: Vec<MonitorInfo>,
-    pub active_index: usize,
-    pub latest_frame: Option<CapturedFrame>,
-    pub last_error: Option<String>,
-    pub status_notice: Option<String>,
-    pub actual_fps: f32,
-    pub frame_unchanged: bool,
+struct CaptureSnapshot {
+    monitors: Vec<MonitorInfo>,
+    active_index: usize,
+    latest_frame: Option<CapturedFrame>,
+    last_error: Option<String>,
+    status_notice: Option<String>,
+    actual_fps: f32,
+    dirty: bool,
+    monitors_dirty: bool,
+    error_dirty: bool,
+}
+
+impl CaptureSnapshot {
+    fn set_monitors(&mut self, monitors: Vec<MonitorInfo>) {
+        if self.monitors != monitors {
+            self.monitors = monitors;
+            self.monitors_dirty = true;
+            self.dirty = true;
+        }
+    }
+
+    fn set_error(&mut self, err: Option<String>) {
+        if self.last_error != err {
+            self.last_error = err;
+            self.error_dirty = true;
+            self.dirty = true;
+        }
+    }
+
+    fn set_active_index(&mut self, idx: usize) {
+        if self.active_index != idx {
+            self.active_index = idx;
+            self.dirty = true;
+        }
+    }
+
+    fn set_notice(&mut self, notice: String) {
+        self.status_notice = Some(notice);
+        self.dirty = true;
+    }
+
+    fn set_frame(&mut self, frame: CapturedFrame, fps: f32) {
+        self.latest_frame = Some(frame);
+        self.actual_fps = fps;
+        self.dirty = true;
+    }
 }
 
 struct WorkerControl {
     target_index: usize,
     target_id: Option<u32>,
     target_name: Option<String>,
-    interval_ms: u64,
+    interval: Duration,
     paused: bool,
     force_refresh_monitors: bool,
     force_capture: bool,
     shutdown: bool,
 }
 
-/// Fast deterministic 64-bit hash over an RGBA buffer to skip unchanged GPU uploads.
-///
-/// Samples 8-byte words on a 16-byte stride (alternating half-stride per block) plus
-/// the trailing bytes so even tiny UI/cursor/text updates are detected in sub-millisecond time.
-pub fn fast_frame_hash(bytes: &[u8], width: u32, height: u32) -> u64 {
-    const MUL: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut hash = 0xCBF2_9CE4_8422_2325_u64;
-    hash = (hash ^ (width as u64)).wrapping_mul(MUL);
-    hash = (hash ^ (height as u64)).wrapping_mul(MUL);
-    hash = (hash ^ (bytes.len() as u64)).wrapping_mul(MUL);
-
-    let len = bytes.len();
-    let mut offset = 0usize;
-    while offset + 8 <= len {
-        let word = u64::from_ne_bytes(bytes[offset..offset + 8].try_into().unwrap());
-        hash = (hash ^ word).wrapping_mul(MUL);
-        offset += 16;
-    }
-
-    if len >= 8 {
-        let tail = u64::from_ne_bytes(bytes[len - 8..len].try_into().unwrap());
-        hash = (hash ^ tail).wrapping_mul(MUL);
-    } else {
-        for &b in bytes {
-            hash = (hash ^ (b as u64)).wrapping_mul(MUL);
-        }
-    }
-
-    hash ^ (hash >> 32)
+/// Full-frame SIMD 64-bit hash (XXH3) over an RGBA buffer plus its dimensions
+/// to skip unchanged GPU uploads without missing small UI/cursor/text updates.
+pub fn frame_hash(bytes: &[u8], width: u32, height: u32) -> u64 {
+    let mut hasher = Xxh3::new();
+    hasher.update(&width.to_le_bytes());
+    hasher.update(&height.to_le_bytes());
+    hasher.update(bytes);
+    hasher.digest()
 }
 
 /// Resolves the best matching monitor index by ID first, then name, then fallback index, else `0`.
@@ -99,15 +126,15 @@ pub fn resolve_monitor_index(
     if monitors.is_empty() {
         return 0;
     }
-    if let Some(id) = preferred_id {
-        if let Some(idx) = monitors.iter().position(|m| m.id == id) {
-            return idx;
-        }
+    if let Some(id) = preferred_id
+        && let Some(idx) = monitors.iter().position(|m| m.id == id)
+    {
+        return idx;
     }
-    if let Some(name) = preferred_name {
-        if let Some(idx) = monitors.iter().position(|m| m.name == name) {
-            return idx;
-        }
+    if let Some(name) = preferred_name
+        && let Some(idx) = monitors.iter().position(|m| m.name == name)
+    {
+        return idx;
     }
     if fallback_idx < monitors.len() {
         return fallback_idx;
@@ -171,14 +198,14 @@ impl CaptureWorker {
         preferred_id: Option<u32>,
         preferred_name: Option<String>,
         fallback_index: usize,
-        interval_ms: u64,
+        interval: Duration,
     ) -> Self {
         let control = Arc::new((
             Mutex::new(WorkerControl {
                 target_index: fallback_index,
                 target_id: preferred_id,
                 target_name: preferred_name,
-                interval_ms: interval_ms.max(10),
+                interval: interval.max(Duration::from_millis(10)),
                 paused: false,
                 force_refresh_monitors: true,
                 force_capture: true,
@@ -207,65 +234,78 @@ impl CaptureWorker {
 
     pub fn set_monitor(&self, index: usize, id: Option<u32>, name: Option<String>) {
         let (lock, cvar) = &*self.control;
-        if let Ok(mut ctrl) = lock.lock() {
-            ctrl.target_index = index;
-            ctrl.target_id = id;
-            ctrl.target_name = name;
-            ctrl.force_capture = true;
-            cvar.notify_all();
-        }
+        let mut ctrl = lock.lock();
+        ctrl.target_index = index;
+        ctrl.target_id = id;
+        ctrl.target_name = name;
+        ctrl.force_capture = true;
+        cvar.notify_all();
     }
 
-    pub fn set_interval_ms(&self, interval_ms: u64) {
+    pub fn set_interval(&self, interval: Duration) {
         let (lock, cvar) = &*self.control;
-        if let Ok(mut ctrl) = lock.lock() {
-            ctrl.interval_ms = interval_ms.max(10);
-            cvar.notify_all();
-        }
+        let mut ctrl = lock.lock();
+        ctrl.interval = interval.max(Duration::from_millis(10));
+        cvar.notify_all();
     }
 
     pub fn set_paused(&self, paused: bool) {
         let (lock, cvar) = &*self.control;
-        if let Ok(mut ctrl) = lock.lock() {
-            if ctrl.paused != paused {
-                ctrl.paused = paused;
-                if !paused {
-                    ctrl.force_capture = true;
-                }
-                cvar.notify_all();
+        let mut ctrl = lock.lock();
+        if ctrl.paused != paused {
+            ctrl.paused = paused;
+            if !paused {
+                ctrl.force_capture = true;
             }
+            cvar.notify_all();
         }
     }
 
     pub fn refresh_monitors(&self) {
         let (lock, cvar) = &*self.control;
-        if let Ok(mut ctrl) = lock.lock() {
-            ctrl.force_refresh_monitors = true;
-            ctrl.force_capture = true;
-            cvar.notify_all();
-        }
+        let mut ctrl = lock.lock();
+        ctrl.force_refresh_monitors = true;
+        ctrl.force_capture = true;
+        cvar.notify_all();
     }
 
-    pub fn take_snapshot(&self) -> CaptureSnapshot {
-        let Ok(mut snap) = self.snapshot.lock() else {
-            return CaptureSnapshot::default();
+    /// Takes pending changes from the worker thread without cloning unchanged metadata.
+    pub fn take_update(&self) -> Option<CaptureUpdate> {
+        let mut snap = self.snapshot.lock();
+        if !snap.dirty {
+            return None;
+        }
+        snap.dirty = false;
+
+        let monitors = if snap.monitors_dirty {
+            snap.monitors_dirty = false;
+            Some(snap.monitors.clone())
+        } else {
+            None
         };
-        CaptureSnapshot {
-            monitors: snap.monitors.clone(),
+        let last_error = if snap.error_dirty {
+            snap.error_dirty = false;
+            Some(snap.last_error.clone())
+        } else {
+            None
+        };
+
+        Some(CaptureUpdate {
+            monitors,
             active_index: snap.active_index,
             latest_frame: snap.latest_frame.take(),
-            last_error: snap.last_error.clone(),
+            last_error,
             status_notice: snap.status_notice.take(),
             actual_fps: snap.actual_fps,
-            frame_unchanged: snap.frame_unchanged,
-        }
+        })
     }
 }
 
 impl Drop for CaptureWorker {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.control;
-        if let Ok(mut ctrl) = lock.lock() {
+        {
+            let mut ctrl = lock.lock();
             ctrl.shutdown = true;
             cvar.notify_all();
         }
@@ -287,18 +327,12 @@ fn capture_loop(
     let mut fps_ema: f32 = 0.0;
 
     loop {
-        let (target_index, target_id, target_name, interval_ms, need_refresh, force_capture) = {
+        let (target_index, target_id, target_name, interval, need_refresh, force_capture) = {
             let (lock, cvar) = &*control;
-            let mut ctrl = match lock.lock() {
-                Ok(guard) => guard,
-                Err(_) => break,
-            };
+            let mut ctrl = lock.lock();
 
             while ctrl.paused && !ctrl.shutdown {
-                ctrl = match cvar.wait(ctrl) {
-                    Ok(guard) => guard,
-                    Err(_) => return,
-                };
+                cvar.wait(&mut ctrl);
             }
             if ctrl.shutdown {
                 break;
@@ -313,7 +347,7 @@ fn capture_loop(
                 ctrl.target_index,
                 ctrl.target_id,
                 ctrl.target_name.clone(),
-                ctrl.interval_ms,
+                ctrl.interval,
                 need_refresh,
                 force_capture,
             )
@@ -326,18 +360,18 @@ fn capture_loop(
                 Ok((raw, infos)) => {
                     monitors = raw;
                     monitor_infos = infos;
-                    if let Ok(mut snap) = snapshot.lock() {
-                        snap.monitors = monitor_infos.clone();
-                        if !monitor_infos.is_empty() {
-                            snap.last_error = None;
+                    let has_monitors = !monitor_infos.is_empty();
+                    {
+                        let mut snap = snapshot.lock();
+                        snap.set_monitors(monitor_infos.clone());
+                        if has_monitors {
+                            snap.set_error(None);
                         }
                     }
                     repaint_ctx.request_repaint();
                 }
                 Err(err) => {
-                    if let Ok(mut snap) = snapshot.lock() {
-                        snap.last_error = Some(err);
-                    }
+                    snapshot.lock().set_error(Some(err));
                     repaint_ctx.request_repaint();
                     wait_for_next(&control, Duration::from_millis(500));
                     continue;
@@ -346,9 +380,9 @@ fn capture_loop(
         }
 
         if monitor_infos.is_empty() {
-            if let Ok(mut snap) = snapshot.lock() {
-                snap.last_error = Some("No monitors detected.".to_string());
-            }
+            snapshot
+                .lock()
+                .set_error(Some("No monitors detected.".to_string()));
             repaint_ctx.request_repaint();
             wait_for_next(&control, Duration::from_millis(750));
             continue;
@@ -381,11 +415,12 @@ fn capture_loop(
                         active_info = monitor_infos[active_idx].clone();
 
                         let switched = active_info.id != prev_id;
-                        if let Ok(mut snap) = snapshot.lock() {
-                            snap.monitors = monitor_infos.clone();
-                            snap.active_index = active_idx;
+                        {
+                            let mut snap = snapshot.lock();
+                            snap.set_monitors(monitor_infos.clone());
+                            snap.set_active_index(active_idx);
                             if switched {
-                                snap.status_notice = Some(format!(
+                                snap.set_notice(format!(
                                     "Monitor disconnected — switched to Screen {}",
                                     active_idx + 1
                                 ));
@@ -394,11 +429,10 @@ fn capture_loop(
 
                         if switched {
                             let (lock, _) = &*control;
-                            if let Ok(mut ctrl) = lock.lock() {
-                                ctrl.target_index = active_idx;
-                                ctrl.target_id = Some(active_info.id);
-                                ctrl.target_name = Some(active_info.name.clone());
-                            }
+                            let mut ctrl = lock.lock();
+                            ctrl.target_index = active_idx;
+                            ctrl.target_id = Some(active_info.id);
+                            ctrl.target_name = Some(active_info.name.clone());
                         }
 
                         monitors[active_idx]
@@ -416,16 +450,14 @@ fn capture_loop(
                 let width = rgba_img.width();
                 let height = rgba_img.height();
                 let rgba = rgba_img.into_raw();
-                let hash = fast_frame_hash(&rgba, width, height);
+                let hash = frame_hash(&rgba, width, height);
                 let key = (hash, width, height, active_info.id);
 
                 let unchanged = !force_capture && last_hash == Some(key);
                 if unchanged {
-                    if let Ok(mut snap) = snapshot.lock() {
-                        snap.active_index = active_idx;
-                        snap.last_error = None;
-                        snap.frame_unchanged = true;
-                    }
+                    let mut snap = snapshot.lock();
+                    snap.set_active_index(active_idx);
+                    snap.set_error(None);
                 } else {
                     last_hash = Some(key);
 
@@ -443,24 +475,30 @@ fn capture_loop(
                     }
                     last_frame_time = Some(now);
 
-                    if let Ok(mut snap) = snapshot.lock() {
-                        snap.active_index = active_idx;
-                        snap.last_error = None;
-                        snap.frame_unchanged = false;
-                        snap.actual_fps = fps_ema;
-                        snap.latest_frame = Some(CapturedFrame {
-                            width,
-                            height,
-                            rgba,
-                        });
+                    let color_image = egui::ColorImage::from_rgba_unmultiplied(
+                        [width as usize, height as usize],
+                        &rgba,
+                    );
+                    {
+                        let mut snap = snapshot.lock();
+                        snap.set_active_index(active_idx);
+                        snap.set_error(None);
+                        snap.set_frame(
+                            CapturedFrame {
+                                size: [width, height],
+                                image: color_image,
+                            },
+                            fps_ema,
+                        );
                     }
                     repaint_ctx.request_repaint();
                 }
             }
             Err(err) => {
-                if let Ok(mut snap) = snapshot.lock() {
-                    snap.active_index = active_idx;
-                    snap.last_error = Some(err);
+                {
+                    let mut snap = snapshot.lock();
+                    snap.set_active_index(active_idx);
+                    snap.set_error(Some(err));
                 }
                 repaint_ctx.request_repaint();
                 wait_for_next(&control, Duration::from_millis(500));
@@ -469,8 +507,7 @@ fn capture_loop(
         }
 
         let elapsed = tick_start.elapsed();
-        let target = Duration::from_millis(interval_ms);
-        let remaining = target.saturating_sub(elapsed);
+        let remaining = interval.saturating_sub(elapsed);
         if !remaining.is_zero() {
             wait_for_next(&control, remaining);
         }
@@ -479,12 +516,11 @@ fn capture_loop(
 
 fn wait_for_next(control: &Arc<(Mutex<WorkerControl>, Condvar)>, duration: Duration) {
     let (lock, cvar) = &**control;
-    if let Ok(ctrl) = lock.lock() {
-        if ctrl.shutdown || ctrl.force_capture || ctrl.force_refresh_monitors {
-            return;
-        }
-        let _ = cvar.wait_timeout(ctrl, duration);
+    let mut ctrl = lock.lock();
+    if ctrl.shutdown || ctrl.force_capture || ctrl.force_refresh_monitors {
+        return;
     }
+    let _ = cvar.wait_for(&mut ctrl, duration);
 }
 
 #[cfg(test)]
@@ -518,14 +554,14 @@ mod tests {
     fn hash_is_deterministic_and_sensitive() {
         let a = vec![42u8; 64 * 4];
         let mut b = a.clone();
-        assert_eq!(fast_frame_hash(&a, 8, 8), fast_frame_hash(&b, 8, 8));
+        assert_eq!(frame_hash(&a, 8, 8), frame_hash(&b, 8, 8));
 
-        // Flip a byte inside a sampled word
-        b[16] = 99;
-        assert_ne!(fast_frame_hash(&a, 8, 8), fast_frame_hash(&b, 8, 8));
+        // Flip a single byte at an odd offset to verify full-frame coverage.
+        b[9] = 99;
+        assert_ne!(frame_hash(&a, 8, 8), frame_hash(&b, 8, 8));
 
-        // Different dimensions yield a different hash
-        assert_ne!(fast_frame_hash(&a, 8, 8), fast_frame_hash(&a, 16, 4));
+        // Different dimensions yield a different hash.
+        assert_ne!(frame_hash(&a, 8, 8), frame_hash(&a, 16, 4));
     }
 
     #[test]

@@ -4,41 +4,18 @@ mod app;
 mod capture;
 mod config;
 mod crop;
+mod platform;
+mod ui;
 
 use eframe::egui;
 
 use crate::app::ScreenMonitorApp;
-use crate::config::{parse_cli_args, AppConfig};
+use crate::config::{AppConfig, CliOptions};
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
 
-fn print_help() {
-    let config_path = AppConfig::config_path()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "<unavailable>".to_string());
-    println!(
-        "ScreenMonitor {}\n\
-         \n\
-         Usage: screenmonitor [OPTIONS]\n\
-         \n\
-         Options:\n\
-           --no-save    Do not load or save setting changes for this session\n\
-           --reset      Delete saved settings and launch with defaults\n\
-           -h, --help   Print this help message and exit\n\
-         \n\
-         Config file:\n\
-           {}",
-        env!("CARGO_PKG_VERSION"),
-        config_path
-    );
-}
-
-fn main() -> eframe::Result<()> {
-    let cli = parse_cli_args(std::env::args().skip(1));
-    if cli.show_help {
-        print_help();
-        return Ok(());
-    }
+fn main() -> eframe::Result {
+    let cli = CliOptions::parse_with_config_help();
 
     let config = if cli.no_save {
         if cli.reset {
