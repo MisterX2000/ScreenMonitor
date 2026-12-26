@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, Key, KeyboardShortcut, Modifiers, Pos2, Vec2};
+use eframe::egui::{self, Key, KeyboardShortcut, Modifiers, Pos2, Vec2};
 
 use crate::capture::{CaptureWorker, MonitorInfo};
 use crate::config::{
@@ -663,9 +663,9 @@ impl eframe::App for ScreenMonitorApp {
         #[cfg(target_os = "macos")]
         {
             if visuals.dark_mode {
-                Color32::from_rgb(10, 10, 14).to_normalized_gamma_f32()
+                egui::Color32::from_rgb(10, 10, 14).to_normalized_gamma_f32()
             } else {
-                Color32::from_rgb(232, 234, 240).to_normalized_gamma_f32()
+                egui::Color32::from_rgb(232, 234, 240).to_normalized_gamma_f32()
             }
         }
         #[cfg(not(target_os = "macos"))]
