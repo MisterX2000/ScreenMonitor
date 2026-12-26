@@ -1,0 +1,35 @@
+[package]
+name = "screenmonitor"
+version = "2.0.0-rc.1"
+edition = "2021"
+description = "Lightweight cross-platform screen monitor and Picture-in-Picture preview utility"
+license = "MIT"
+repository = "https://github.com/MisterX2000/ScreenMonitor"
+
+[dependencies]
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "links", "x11", "wayland"] }
+xcap = "0.11"
+serde = { version = "1", features = ["derive"] }
+toml = "1"
+directories = "6"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+raw-window-handle = "0.6"
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSResponder", "NSView", "NSWindow", "objc2-core-foundation"] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+opt-level = 3
+
+[package.metadata.packager]
+product-name = "ScreenMonitor"
+identifier = "com.misterx2000.screenmonitor"
+out-dir = "./target/packager"
+icons = ["assets/icon.png", "assets/icon.ico"]
+binaries = [{ path = "screenmonitor", main = true }]

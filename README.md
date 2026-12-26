@@ -1,13 +1,110 @@
 # ScreenMonitor
-<a href='//www.microsoft.com/store/apps/9P18RMBMX3FC?ocid=badge'><img src='https://assets.windowsphone.com/85864462-9c82-451e-9355-a3d5f874397a/English_get-it-from-MS_InvariantCulture_Default.png' alt='English badge'/></a>
+
+A lightweight, cross-platform screen monitor and Picture-in-Picture preview utility written in pure Rust (`egui`/`eframe` + `wgpu` + `xcap`).
+
+## Features
+
+- **Minimal UI**: Live aspect-preserved display preview with a slim clickable bottom status bar and a clickable version link to GitHub Releases.
+- **Automatic Light/Dark mode**: Follows the native OS theme automatically on Windows, macOS, and Linux.
+- **Borderless PiP mode**: Press `B` to toggle frameless mode — drag anywhere to move, drag edges/corners to resize, hover near the bottom for a quick status pill.
+- **Region cropping**: `Shift+Drag` (or press `C`) to zoom into any region of a display via GPU UV cropping; `Esc` or double-click to reset.
+- **Opacity & click-through**: Adjust true window transparency (`[` / `]`, 15%–100%) and toggle mouse pass-through (`X`). Re-focus the window via `Alt+Tab` / `Cmd+Tab` / Taskbar / Dock to automatically exit click-through mode.
+- **Smart power saving**: Dedicated background capture thread, reused GPU texture, automatic pause when minimized/hidden, and fast frame hashing to skip unchanged GPU uploads.
+- **Persistent settings**: Remembers selected monitor, scale, refresh rate, TopMost, borderless mode, opacity, window position/size, and crop region across restarts (stored as TOML in your OS config directory). Click-through is never persisted so the app always launches interactive.
 
 ## Hotkeys
-| Key      | Action                       |
-| -------- | ---------------------------- |
-| Up       | Scale window up              |
-| Down     | Scale window down            |
-| Left     | Next screen                  |
-| Right    | Previous screen              |
-| PageUp   | Higher refresh rate (slower) |
-| PageDown | Lower refresh rate (faster)  |
-| T        | Toggle TopMost               |
+
+| Key | Action |
+| --- | --- |
+| `→` | Next screen |
+| `←` | Previous screen |
+| `↑` | Scale window up |
+| `↓` | Scale window down |
+| `PageUp` | Slower refresh rate |
+| `PageDown` | Faster refresh rate |
+| `T` | Toggle TopMost |
+| `B` | Toggle borderless PiP mode |
+| `X` | Toggle click-through (re-focus window to exit) |
+| `[` / `]` | Decrease / increase window opacity |
+| `C` | Toggle crop selection mode |
+| `R` | Refresh monitor list |
+| `Cmd/Ctrl+Shift+R` | Reset settings to defaults |
+| `Esc` | Close help overlay, cancel crop mode, or reset crop |
+| `H` / `?` | Toggle shortcut help overlay |
+
+## Mouse Controls
+
+| Action | Effect |
+| --- | --- |
+| Scroll wheel | Scale window up / down |
+| `Shift+Drag` | Select region crop |
+| Double-click preview | Reset crop to full screen |
+| Right-click preview | Open context menu (monitors, rate, scale, crop, opacity, toggles) |
+| Click status bar chips | Cycle screen / scale / rate, reset crop/opacity, toggle TopMost, open help |
+| Drag window (PiP mode) | Move frameless window; drag edges/corners to resize |
+
+## Configuration & CLI Options
+
+Settings are persisted as TOML (`config.toml`):
+- **macOS**: `~/Library/Application Support/com.ScreenMonitor.ScreenMonitor/config.toml`
+- **Linux**: `~/.config/screenmonitor/config.toml`
+- **Windows**: `%APPDATA%\ScreenMonitor\ScreenMonitor\config\config.toml`
+
+You can disable saving or reset settings from the right-click context menu (**Save Settings** / **Reset Settings**), with `Cmd/Ctrl+Shift+R`, or via CLI flags:
+
+```bash
+screenmonitor --no-save   # Do not load or save changes for this session
+screenmonitor --reset     # Delete saved settings and start with defaults
+screenmonitor --help      # Print usage and config file location
+```
+
+## Build & Run
+
+Requires Rust 1.95 or newer.
+
+```bash
+cargo run --release
+```
+
+### Platform Notes
+
+- **macOS**: Grant Screen Recording permission on first run under *System Settings → Privacy & Security → Screen & System Audio Recording*, then relaunch the app.
+- **Linux**: Install development packages before building (Ubuntu/Debian example):
+  ```bash
+  sudo apt-get install libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev \
+    libclang-dev libxkbcommon-dev libwayland-dev libegl1-mesa-dev libgbm-dev pkg-config
+  ```
+- **Windows**: Builds directly with MSVC; `assets/icon.ico` is embedded automatically.
+
+## Development
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+## Packaging
+
+Bundles are configured via [`cargo-packager`](https://docs.crabnebula.dev/packager/) under `[package.metadata.packager]` in `Cargo.toml`:
+
+```bash
+cargo install cargo-packager --locked
+# macOS (.dmg with .app bundle)
+cargo packager --release --formats dmg
+# Linux (.AppImage)
+cargo packager --release --formats appimage
+```
+
+On Windows, the standalone portable binary is produced directly at `target/release/screenmonitor.exe` (with `assets/icon.ico` embedded).
+
+## Releasing
+
+Changes are tracked in [CHANGELOG.md](CHANGELOG.md) using the [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) format. Pushing a `v*` tag triggers [`.github/workflows/release.yml`](.github/workflows/release.yml) to build and publish macOS `.dmg`, Linux `.AppImage` + raw binary, and Windows `.exe` release assets with notes extracted from `CHANGELOG.md`.
+
+With [`cargo-release`](https://github.com/crate-ci/cargo-release) (configured in `release.toml`):
+
+```bash
+cargo install cargo-release
+cargo release patch --execute   # or minor / major
+```

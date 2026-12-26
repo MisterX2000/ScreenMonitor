@@ -1,0 +1,10 @@
+publish = false
+tag-name = "v{{version}}"
+tag-message = "Release {{tag_name}}"
+pre-release-commit-message = "chore: release {{tag_name}}"
+
+pre-release-replacements = [
+  { file = "CHANGELOG.md", search = "<!-- next-header -->\\n\\n## \\[Unreleased\\]", replace = "<!-- next-header -->\n\n## [Unreleased]\n\n## [{{version}}] - {{date}}", exactly = 1 },
+  { file = "CHANGELOG.md", search = "\\.\\.\\.HEAD", replace = "...{{tag_name}}", exactly = 1 },
+  { file = "CHANGELOG.md", search = "<!-- next-url -->", replace = "<!-- next-url -->\n[Unreleased]: https://github.com/MisterX2000/ScreenMonitor/compare/{{tag_name}}...HEAD", exactly = 1 },
+]
