@@ -68,7 +68,17 @@ jobs:
         env:
           APPIMAGE_EXTRACT_AND_RUN: '1'
         run: |
-          cargo packager --release --formats appimage
+          if ! cargo packager --release --formats appimage; then
+            echo "Fixing AppRun permissions for appimagetool and finishing AppImage..."
+            APPDIR="target/packager/.cargo-packager/appimage/screenmonitor.AppDir"
+            chmod -R a+rX "$APPDIR"
+            chmod 0755 "$APPDIR/AppRun"
+            OUTPUT="$PWD/target/packager/screenmonitor_${{ github.ref_name }}_x86_64.AppImage" \
+              "$HOME/.cache/.cargo-packager/AppImage/linuxdeploy-x86_64.AppImage" \
+              --appimage-extract-and-run \
+              --appdir "$APPDIR" \
+              --output appimage
+          fi
           mkdir -p release-artifacts
           cp target/packager/*.AppImage "release-artifacts/ScreenMonitor-${{ github.ref_name }}-linux-x86_64.AppImage"
           cp target/release/screenmonitor "release-artifacts/screenmonitor-${{ github.ref_name }}-linux-x86_64"

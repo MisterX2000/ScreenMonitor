@@ -31,5 +31,5 @@ opt-level = 3
 product-name = "ScreenMonitor"
 identifier = "com.misterx2000.screenmonitor"
 out-dir = "./target/packager"
-icons = ["assets/icon.png", "assets/icon.ico"]
+icons = ["assets/icon.icns", "assets/icon.ico", "assets/icon.png"]
 binaries = [{ path = "screenmonitor", main = true }]
