@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0-rc.5] - 2026-12-26
+
+### Changed
+- Accelerated opaque RGBA-to-`egui::ColorImage` conversion in the capture worker using `as_chunks::<4>()` bulk copy while preserving XXH3 unchanged-frame deduplication.
+- Reused the existing GPU preview texture via `TextureHandle::set_partial` when frame dimensions are unchanged instead of reallocating the texture every frame.
+
+### Fixed
+- Measured `Actual: X.X fps` from capture-loop cadence via lock-free atomics so the Rate tooltip stays accurate on static screens without waking the UI thread.
+
 ## [2.0.0-rc.4] - 2026-12-26
 
 ### Added
@@ -60,7 +69,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed legacy C# WinForms project and Azure Pipelines configuration.
 
 <!-- next-url -->
-[Unreleased]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.4...HEAD
+[Unreleased]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.5...HEAD
+[2.0.0-rc.5]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.4...v2.0.0-rc.5
 [2.0.0-rc.4]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.3...v2.0.0-rc.4
 [2.0.0-rc.3]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.2...v2.0.0-rc.3
 [2.0.0-rc.2]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.1...v2.0.0-rc.2
