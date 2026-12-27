@@ -75,6 +75,7 @@ pub const DEFAULT_SCALE: f32 = 3.0;
 pub const MIN_OPACITY: f32 = 0.15;
 pub const MAX_OPACITY: f32 = 1.0;
 pub const OPACITY_STEP: f32 = 0.1;
+pub const OPACITY_PRESETS: &[u32] = &[100, 85, 75, 60, 50, 30, 15];
 
 /// Command-line options controlling startup persistence behavior.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Parser)]
@@ -87,6 +88,10 @@ pub struct CliOptions {
     /// Delete saved settings and launch with defaults
     #[arg(long)]
     pub reset: bool,
+
+    /// Allow ScreenMonitor to appear in its own screen captures (testing/diagnostics)
+    #[arg(long, hide = true)]
+    pub allow_capture: bool,
 }
 
 impl CliOptions {
@@ -122,6 +127,7 @@ pub struct AppConfig {
     pub window_pos: Option<[f32; 2]>,
     pub window_size: Option<[f32; 2]>,
     pub crop: Option<CropRect>,
+    pub wayland_restore_token: Option<String>,
 }
 
 impl Default for AppConfig {
@@ -140,6 +146,7 @@ impl Default for AppConfig {
             window_pos: None,
             window_size: None,
             crop: None,
+            wayland_restore_token: None,
         }
     }
 }
@@ -288,6 +295,7 @@ mod tests {
                 max_x: 0.8,
                 max_y: 0.9,
             }),
+            wayland_restore_token: Some("tok-123".to_string()),
         };
 
         let encoded = toml::to_string_pretty(&cfg).expect("serialize");
@@ -352,6 +360,16 @@ mod tests {
             CliOptions {
                 no_save: true,
                 reset: true,
+                allow_capture: false,
+            }
+        );
+        assert_eq!(
+            CliOptions::try_parse_from(["screenmonitor", "--allow-capture"])
+                .expect("allow-capture flag"),
+            CliOptions {
+                no_save: false,
+                reset: false,
+                allow_capture: true,
             }
         );
 
