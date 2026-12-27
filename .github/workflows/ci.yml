@@ -43,15 +43,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libxcb1-dev \
-            libxrandr-dev \
-            libdbus-1-dev \
             libpipewire-0.3-dev \
-            libclang-dev \
+            libxcb1-dev \
+            libx11-dev \
             libxkbcommon-dev \
             libwayland-dev \
-            libegl1-mesa-dev \
-            libgbm-dev \
+            libclang-dev \
             pkg-config
 
       - uses: dtolnay/rust-toolchain@stable

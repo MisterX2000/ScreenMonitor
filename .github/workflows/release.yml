@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest, windows-latest]
+        os: [macos-latest, ubuntu-latest, windows-latest, windows-11-arm]
 
     steps:
       - uses: actions/checkout@v7
@@ -30,15 +30,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libxcb1-dev \
-            libxrandr-dev \
-            libdbus-1-dev \
             libpipewire-0.3-dev \
-            libclang-dev \
+            libxcb1-dev \
+            libx11-dev \
             libxkbcommon-dev \
             libwayland-dev \
-            libegl1-mesa-dev \
-            libgbm-dev \
+            libclang-dev \
             libfuse2 \
             file \
             pkg-config
@@ -87,8 +84,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $arch = if ("${{ runner.arch }}" -eq "ARM64") { "arm64" } else { "x86_64" }
           New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
-          Copy-Item target/release/screenmonitor.exe "release-artifacts/ScreenMonitor-${{ github.ref_name }}-windows-x86_64.exe"
+          Copy-Item target/release/screenmonitor.exe "release-artifacts/ScreenMonitor-${{ github.ref_name }}-windows-$arch.exe"
 
       - uses: actions/upload-artifact@v7
         with:
