@@ -4,8 +4,11 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use ashpd::desktop::PersistMode;
-use ashpd::desktop::screencast::{CursorMode, Screencast, SourceType};
+use ashpd::desktop::screencast::{
+    CursorMode, OpenPipeWireRemoteOptions, Screencast, SelectSourcesOptions, SourceType,
+    StartCastOptions,
+};
+use ashpd::desktop::{CreateSessionOptions, PersistMode};
 use parking_lot::Mutex;
 use pipewire as pw;
 use pw::spa::param::video::{VideoFormat, VideoInfoRaw};
@@ -112,22 +115,21 @@ async fn open_portal_stream(
         .await
         .map_err(|e| format!("ScreenCast portal unavailable: {e}"))?;
     let session = proxy
-        .create_session()
+        .create_session(CreateSessionOptions::default())
         .await
         .map_err(|e| format!("CreateSession failed: {e}"))?;
+    let options = SelectSourcesOptions::default()
+        .set_cursor_mode(CursorMode::EMBEDDED)
+        .set_sources(SourceType::MONITOR)
+        .set_multiple(false)
+        .set_restore_token(restore_token.as_deref())
+        .set_persist_mode(PersistMode::ExplicitlyRevoked);
     proxy
-        .select_sources(
-            &session,
-            CursorMode::Embedded,
-            SourceType::Monitor.into(),
-            false,
-            restore_token.as_deref(),
-            PersistMode::ExplicitlyRevoked,
-        )
+        .select_sources(&session, options)
         .await
         .map_err(|e| format!("SelectSources failed: {e}"))?;
     let response = proxy
-        .start(&session, None)
+        .start(&session, None, StartCastOptions::default())
         .await
         .map_err(|e| format!("ScreenCast start failed: {e}"))?
         .response()
@@ -142,7 +144,7 @@ async fn open_portal_stream(
         .size()
         .map(|(w, h)| (w.max(1) as u32, h.max(1) as u32));
     let fd = proxy
-        .open_pipe_wire_remote(&session)
+        .open_pipe_wire_remote(&session, OpenPipeWireRemoteOptions::default())
         .await
         .map_err(|e| format!("OpenPipeWireRemote failed: {e}"))?;
     Ok((fd, node_id, new_token, size))

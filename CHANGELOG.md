@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Upgraded `ashpd` to `0.14` (`zbus 6.9.0`), fixing `RUSTSEC-2026-0724` and eliminating the unmaintained `zbus_names`, `zvariant`, and `zvariant_derive` transitive warnings.
+
+### Changed
+- Upgraded `pipewire` (`0.9` → `0.10`), `parking_lot` (`0.12` → `0.13`), and `windows` (`0.61` → `0.101`).
+
 ## [2.0.0-rc.7] - 2026-12-27
 
 ### Added
