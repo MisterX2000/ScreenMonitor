@@ -1,6 +1,6 @@
 # ScreenMonitor
 
-A lightweight, cross-platform screen monitor and Picture-in-Picture preview utility written in pure Rust (`egui`/`eframe` + `wgpu` + `xcap`).
+A lightweight, cross-platform screen monitor and Picture-in-Picture preview utility written in pure Rust (`winit` + `softbuffer` + `fontdue`, with native event-driven OS capture).
 
 ## Features
 
@@ -8,9 +8,10 @@ A lightweight, cross-platform screen monitor and Picture-in-Picture preview util
 - **Automatic Light/Dark mode**: Follows the native OS theme automatically on Windows, macOS, and Linux.
 - **Borderless PiP mode**: Press `B` to toggle frameless mode — drag anywhere to move, drag edges/corners to resize, hover near the bottom for a quick status pill. Preserves the current window size across toggles, and `Scale` updates dynamically as you resize.
 - **Optional aspect ratio lock**: Disabled by default; press `A` (or toggle in the right-click menu) to snap the window to exact zero-border screen proportions after resizing.
-- **Region cropping**: `Shift+Drag` (or press `C`) to zoom into any region of a display via GPU UV cropping; `Esc` or double-click to reset.
+- **Region cropping**: `Shift+Drag` (or press `C`) to zoom into any region of a display with hardware/capture-side cropping where supported; `Esc` or double-click to reset.
 - **Opacity & click-through**: Adjust true window transparency (`[` / `]`, 15%–100%) and toggle mouse pass-through (`X`). Re-focus the window via `Alt+Tab` / `Cmd+Tab` / Taskbar / Dock to automatically exit click-through mode.
-- **Smart power saving**: Dedicated background capture thread, reused GPU texture, automatic pause when minimized/hidden, and fast frame hashing to skip unchanged GPU uploads.
+- **Self-capture exclusion**: Enabled by default on Windows (`WDA_EXCLUDEFROMCAPTURE`) and macOS (`SCContentFilter` excluding own window) so previews never recurse into themselves.
+- **Smart power saving**: Event-driven native capture backends (DXGI Desktop Duplication → WGC → GDI on Windows; `ScreenCaptureKit` on macOS; X11 `MIT-SHM`/`XDamage` and Wayland `ashpd`/`PipeWire` on Linux), `ControlFlow::Wait` when idle, automatic pause when minimized/hidden, and transient rasterize-and-drop glyph caching.
 - **Persistent settings**: Remembers selected monitor, scale, refresh rate, TopMost, borderless mode, opacity, window position/size, and crop region across restarts (stored as TOML in your OS config directory). Click-through is never persisted so the app always launches interactive.
 
 ## Hotkeys
@@ -73,8 +74,8 @@ cargo run --release
 - **macOS**: Grant Screen Recording permission on first run under *System Settings → Privacy & Security → Screen & System Audio Recording*, then relaunch the app.
 - **Linux**: Install development packages before building (Ubuntu/Debian example):
   ```bash
-  sudo apt-get install libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev \
-    libclang-dev libxkbcommon-dev libwayland-dev libegl1-mesa-dev libgbm-dev pkg-config
+  sudo apt-get install libpipewire-0.3-dev libxcb1-dev libx11-dev libxkbcommon-dev \
+    libwayland-dev libclang-dev pkg-config
   ```
 - **Windows**: Builds directly with MSVC; `assets/icon.ico` is embedded automatically.
 

@@ -9,6 +9,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Native self-capture exclusion enabled by default (`WDA_EXCLUDEFROMCAPTURE` on Windows and `SCContentFilter` window exclusion on macOS), with a hidden `--allow-capture` CLI flag for testing/screenshots.
+- Persistent Wayland ScreenCast `restore_token` (`wayland_restore_token` in `config.toml`) to avoid repeated portal prompts across restarts.
+- Windows ARM64 (`windows-11-arm`) release binary in GitHub Actions release workflow.
+
+### Changed
+- Replaced `eframe`/`egui`/`wgpu`/`xcap` with a single lightweight pure-Rust UI built on `winit` + `softbuffer` + `fontdue` (transient rasterize-and-drop glyph caching) and event-driven OS capture backends:
+  - **Windows**: DXGI Desktop Duplication (non-blocking `AcquireNextFrame(0)` with kernel `Condvar` idle sleep and cursor/no-op frame skipping) → Windows Graphics Capture (`IsBorderRequired = false`) → persistent GDI `DIBSection` fallback with XXH3 deduplication.
+  - **macOS**: `ScreenCaptureKit` (`SCStream`) with hardware `sourceRect` crop, downscaling, cursor capture, and `SCFrameStatus::Complete` filtering.
+  - **Linux**: X11 (`RandR` + `MIT-SHM` + `XDamage`) and Wayland (`ashpd` ScreenCast + `PipeWire`).
+- Dramatically reduced binary size, startup latency, CPU usage, and memory footprint across platforms (Windows ARM64: ~1.47 MB binary, ~52 ms warm startup, ~29.5 MB WS / ~26.5 MB Private, 1.5%–5.5% 1-core CPU; macOS ARM64: ~1.54 MB binary, ~159 ms warm startup, 46 MB Physical Footprint, 0.19% 1-core idle CPU).
+- Updated Linux CI and release build dependencies to remove GTK4 (`libpipewire-0.3-dev`, `libxcb1-dev`, `libx11-dev`, `libxkbcommon-dev`, `libwayland-dev`, `libclang-dev`, `pkg-config`).
+
+### Fixed
+- Centered the Help overlay (`H` / `?`) within the preview region so it never overlaps the bottom status bar at `Scale 3.0`.
+- Eliminated per-tick `Vec<MonitorInfo>` allocations inside the Windows capture loop.
+
+### Removed
+- Removed `eframe`, `egui`, `wgpu`, and `xcap` dependencies and their GPU shader/runtime overhead.
+
 ## [2.0.0-rc.6] - 2026-12-26
 
 ### Changed
