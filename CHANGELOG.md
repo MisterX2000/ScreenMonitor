@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Embedded `Inter-Regular.ttf` (v4.1, SIL OFL 1.1) for consistent cross-platform UI typography without OS font-path lookup or symbol fallback fonts.
+- Modularized `src/renderer.rs` into `src/ui/` (`font`, `draw`, `menu`, `status_bar`, `help`) and split `src/capture/windows.rs` into `src/capture/windows/` (`mod`, `dxgi`, `wgc`, `gdi`).
+- Unified keyboard shortcuts, context-menu items, and status-bar chip actions into a single `AppAction` enum and extracted shared `WorkerControl`, `FpsTracker`, `frame_hash`, and `box_sample_pair` helpers across capture backends.
+
+### Fixed
+- Fixed Wayland `Drop` potentially blocking on thread join by quitting the PipeWire `MainLoop` via `pipewire::channel`.
+- Eliminated the redundant per-frame full-buffer SHM copy in X11 capture by hashing and packing directly from shared memory.
+
 ## [2.0.0-rc.9] - 2026-12-31
 
 ### Added

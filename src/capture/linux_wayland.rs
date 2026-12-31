@@ -1,6 +1,5 @@
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
@@ -9,43 +8,38 @@ use ashpd::desktop::screencast::{
     StartCastOptions,
 };
 use ashpd::desktop::{CreateSessionOptions, PersistMode};
-use parking_lot::Mutex;
 use pipewire as pw;
 use pw::spa::param::video::{VideoFormat, VideoInfoRaw};
 use pw::spa::pod::Pod;
 use pw::spa::utils::Direction;
 
-use crate::capture::{CaptureEvent, CaptureTarget, CapturedFrame, FramePool, pack_bgra_region};
-use crate::state::{MonitorInfo, fit_capture_size, update_fps_ema};
+use crate::capture::{
+    CaptureEvent, CapturedFrame, FpsTracker, FramePool, WorkerControl, pack_bgra_region,
+};
+use crate::state::{MonitorInfo, fit_capture_size};
 
 pub struct WaylandCaptureWorker {
-    control: Arc<Mutex<CaptureTarget>>,
-    shutdown: Arc<AtomicBool>,
-    fps_bits: Arc<AtomicU32>,
+    control: Arc<WorkerControl>,
+    pw_tx: Option<pw::channel::Sender<()>>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl WaylandCaptureWorker {
     pub fn spawn(
         restore_token: Option<String>,
-        initial: CaptureTarget,
+        control: Arc<WorkerControl>,
         pool: FramePool,
         on_event: Arc<dyn Fn(CaptureEvent) + Send + Sync>,
     ) -> Self {
-        let control = Arc::new(Mutex::new(initial));
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let fps_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+        let (pw_tx, pw_rx) = pw::channel::channel::<()>();
         let c_ctrl = Arc::clone(&control);
-        let c_shut = Arc::clone(&shutdown);
-        let c_fps = Arc::clone(&fps_bits);
         let handle = thread::Builder::new()
             .name("wayland-capture".to_string())
             .spawn(move || {
                 if let Err(err) = run_portal_and_pipewire(
                     restore_token,
                     c_ctrl,
-                    c_shut,
-                    c_fps,
+                    pw_rx,
                     pool,
                     Arc::clone(&on_event),
                 ) {
@@ -55,24 +49,18 @@ impl WaylandCaptureWorker {
             .expect("failed to spawn Wayland capture thread");
         Self {
             control,
-            shutdown,
-            fps_bits,
+            pw_tx: Some(pw_tx),
             handle: Some(handle),
         }
-    }
-
-    pub fn update(&self, f: impl FnOnce(&mut CaptureTarget)) {
-        f(&mut self.control.lock());
-    }
-
-    pub fn actual_fps(&self) -> f32 {
-        f32::from_bits(self.fps_bits.load(Ordering::Relaxed))
     }
 }
 
 impl Drop for WaylandCaptureWorker {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Relaxed);
+        self.control.request_shutdown();
+        if let Some(tx) = self.pw_tx.take() {
+            let _ = tx.send(());
+        }
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -81,9 +69,8 @@ impl Drop for WaylandCaptureWorker {
 
 fn run_portal_and_pipewire(
     restore_token: Option<String>,
-    control: Arc<Mutex<CaptureTarget>>,
-    shutdown: Arc<AtomicBool>,
-    fps_bits: Arc<AtomicU32>,
+    control: Arc<WorkerControl>,
+    pw_rx: pw::channel::Receiver<()>,
     pool: FramePool,
     cb: Arc<dyn Fn(CaptureEvent) + Send + Sync>,
 ) -> Result<(), String> {
@@ -104,10 +91,10 @@ fn run_portal_and_pipewire(
             is_primary: true,
         }]));
     }
-    if shutdown.load(Ordering::Relaxed) {
+    if control.is_shutdown() {
         return Ok(());
     }
-    run_pipewire_loop(fd, node_id, control, shutdown, fps_bits, pool, cb)
+    run_pipewire_loop(fd, node_id, control, pw_rx, pool, cb)
 }
 
 async fn open_portal_stream(
@@ -154,23 +141,33 @@ async fn open_portal_stream(
 
 struct StreamState {
     format: VideoInfoRaw,
-    last_emit: Option<Instant>,
-    fps_ema: f32,
+    fps_tracker: FpsTracker,
     last_size: Option<(u32, u32)>,
 }
 
 fn run_pipewire_loop(
     fd: OwnedFd,
     node_id: u32,
-    control: Arc<Mutex<CaptureTarget>>,
-    shutdown: Arc<AtomicBool>,
-    fps_bits: Arc<AtomicU32>,
+    control: Arc<WorkerControl>,
+    pw_rx: pw::channel::Receiver<()>,
     pool: FramePool,
     cb: Arc<dyn Fn(CaptureEvent) + Send + Sync>,
 ) -> Result<(), String> {
     pw::init();
     let mainloop =
         pw::main_loop::MainLoopRc::new(None).map_err(|e| format!("PipeWire MainLoop: {e}"))?;
+    let _shutdown_src = pw_rx.attach(mainloop.loop_(), {
+        let loop_weak = mainloop.downgrade();
+        move |_| {
+            if let Some(l) = loop_weak.upgrade() {
+                l.quit();
+            }
+        }
+    });
+    if control.is_shutdown() {
+        return Ok(());
+    }
+
     let context = pw::context::ContextRc::new(&mainloop, None)
         .map_err(|e| format!("PipeWire Context: {e}"))?;
     let core = context
@@ -187,14 +184,11 @@ fn run_pipewire_loop(
     let cb_param = Arc::clone(&cb);
     let cb_frame = Arc::clone(&cb);
     let ctrl_frame = Arc::clone(&control);
-    let shut_frame = Arc::clone(&shutdown);
-    let fps_frame = Arc::clone(&fps_bits);
     let loop_weak = mainloop.downgrade();
 
     let state = StreamState {
         format: VideoInfoRaw::default(),
-        last_emit: None,
-        fps_ema: 0.0,
+        fps_tracker: FpsTracker::new(),
         last_size: None,
     };
 
@@ -228,7 +222,7 @@ fn run_pipewire_loop(
             }
         })
         .process(move |stream, user_data| {
-            if shut_frame.load(Ordering::Relaxed) {
+            if ctrl_frame.is_shutdown() {
                 if let Some(l) = loop_weak.upgrade() {
                     l.quit();
                 }
@@ -237,12 +231,12 @@ fn run_pipewire_loop(
             let Some(mut buffer) = stream.dequeue_buffer() else {
                 return;
             };
-            let target = ctrl_frame.lock().clone();
+            let target = ctrl_frame.snapshot_target();
             if target.paused {
                 return;
             }
             let now = Instant::now();
-            if let Some(last) = user_data.last_emit
+            if let Some(last) = user_data.fps_tracker.last_frame()
                 && now.duration_since(last) < target.interval
             {
                 return;
@@ -291,12 +285,7 @@ fn run_pipewire_loop(
                 is_rgba,
                 &mut pixels,
             );
-            if let Some(last) = user_data.last_emit {
-                user_data.fps_ema =
-                    update_fps_ema(user_data.fps_ema, now.duration_since(last).as_secs_f32());
-                fps_frame.store(user_data.fps_ema.to_bits(), Ordering::Relaxed);
-            }
-            user_data.last_emit = Some(now);
+            user_data.fps_tracker.record_frame(&ctrl_frame);
             cb_frame(CaptureEvent::Frame(CapturedFrame {
                 width: dw,
                 height: dh,

@@ -41,10 +41,16 @@ cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo
 
 - `src/main.rs` — CLI bootstrap and `winit` event-loop launch.
 - `src/app.rs` — `winit::ApplicationHandler<AppEvent>` integrating `CoreState`, `softbuffer` presentation, `ControlFlow::Wait` idle sleeping, input routing, and platform window hooks.
-- `src/state.rs` — Pure-Rust `CoreState`, `HostCommand`, `MonitorInfo`, `ThemePalette`, typed keyboard actions (`ShortcutAction`), geometry/hit-testing helpers, debounced config saving, and aspect-ratio snapping.
-- `src/renderer.rs` — Shared 2D pixel renderer for `softbuffer`: transient rasterize-and-drop `FontCache` (`fontdue`), fixed-point cropped frame blit, clickable 24 px status bar, in-window context menu/submenus, Help overlay, crop marquee, pills, and fading toasts.
-- `src/capture/mod.rs` — Shared `CaptureWorker` interface, `CaptureTarget`, `CapturedFrame`, `CaptureEvent`, and `pack_bgra_region()`.
-- `src/capture/windows.rs` — DXGI Desktop Duplication (`AcquireNextFrame(0)` + `Condvar` sleep) → WGC → persistent GDI `DIBSection` fallback.
+- `src/state.rs` — Pure-Rust `CoreState`, `HostCommand`, `MonitorInfo`, `ThemePalette`, unified `AppAction` (shared by keyboard shortcuts, menus, and status-bar chips), geometry/hit-testing helpers, debounced config saving, and aspect-ratio snapping.
+- `src/ui/` — Shared 2D pixel renderer for `softbuffer`:
+  - `src/ui/mod.rs` — `UiRenderer` orchestration, pills, and clipped text rendering.
+  - `src/ui/font.rs` — Transient rasterize-and-drop `FontCache` (`fontdue`) backed by embedded `assets/fonts/Inter-Regular.ttf` (SIL OFL 1.1).
+  - `src/ui/draw.rs` — Low-level pixel primitives, vector checkmarks/submenu arrows, and cropped frame blit.
+  - `src/ui/menu.rs` — In-window context menu, upward-anchored popups, submenu hit-testing, and compaction.
+  - `src/ui/status_bar.rs` — Clickable 24 px status bar chips and narrow-window auto-hiding.
+  - `src/ui/help.rs` — Centered keyboard shortcut Help overlay.
+- `src/capture/mod.rs` — Shared `CaptureWorker`, `WorkerControl`, `FpsTracker`, `FramePool`, `frame_hash()`, `box_sample_pair()`, `pack_bgra_region()`, and display rotation mapping.
+- `src/capture/windows/` — Split 3-tier Windows capture backend: `mod.rs` (worker loop, monitor enumeration, `StagingReadback`), `dxgi.rs` (DXGI Desktop Duplication), `wgc.rs` (Windows Graphics Capture), and `gdi.rs` (persistent GDI `DIBSection` fallback).
 - `src/capture/macos.rs` — `ScreenCaptureKit` (`SCStream`) with hardware crop/downscale and own-window exclusion.
 - `src/capture/linux_x11.rs` — X11 `RandR` + `MIT-SHM` + `XDamage` capture.
 - `src/capture/linux_wayland.rs` — Wayland `ashpd` ScreenCast + `PipeWire` capture with `wayland_restore_token`.

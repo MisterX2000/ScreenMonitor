@@ -14,10 +14,13 @@ use winit::window::{
 use crate::capture::{CaptureEvent, CaptureTarget, CaptureWorker, CapturedFrame, FramePool};
 use crate::config::{AppConfig, SCALE_STEP};
 use crate::platform;
-use crate::renderer::{ChipKind, ContextMenuState, MenuAction, MenuKind, SubmenuKind, UiRenderer};
 use crate::state::{
-    CoreState, HostCommand, MIN_WINDOW_SIZE, Point, RELEASES_URL, RESIZE_BORDER, Rect, ResizeEdge,
-    STATUS_BAR_HEIGHT, ShortcutAction, Size, clamp_point, fit_aspect, hit_test_resize_edge,
+    AppAction, CoreState, HostCommand, MIN_WINDOW_SIZE, Point, RESIZE_BORDER, Rect, ResizeEdge,
+    STATUS_BAR_HEIGHT, Size, clamp_point, fit_aspect, hit_test_resize_edge,
+};
+use crate::ui::{
+    ChipKind, ContextMenuState, MenuClickHit, MenuKind, MenuTarget, UiRenderer, chip_action,
+    chip_popup_kind, hit_test_menu_click,
 };
 
 const ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
@@ -61,49 +64,12 @@ fn edge_to_cursor(edge: ResizeEdge) -> CursorIcon {
     }
 }
 
-fn chip_popup_kind(chip: ChipKind) -> Option<SubmenuKind> {
-    match chip {
-        ChipKind::Screen => Some(SubmenuKind::Monitors),
-        ChipKind::Scale => Some(SubmenuKind::Scale),
-        ChipKind::Rate => Some(SubmenuKind::Rate),
-        ChipKind::Opacity => Some(SubmenuKind::Opacity),
-        _ => None,
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum MenuClickHit {
-    Action(MenuAction),
-    InsideNonClickable,
-    Outside,
-}
-
-/// Hit-tests a click against an open menu/submenu.
-/// Submenu bounds take precedence over the main menu so clicking a separator or
-/// disabled row in an overlapping submenu never triggers a hidden main-menu item,
-/// and clicking non-clickable menu space keeps the menu open.
-fn hit_test_menu_click(menu: &ContextMenuState, pos: Point) -> MenuClickHit {
-    if menu.sub_rect.is_some_and(|sr| sr.contains(pos)) {
-        if let Some((act, _)) = menu.sub_hits.iter().find(|(_, r)| r.contains(pos)) {
-            return MenuClickHit::Action(act.clone());
-        }
-        return MenuClickHit::InsideNonClickable;
-    }
-    if menu.main_rect.contains(pos) {
-        if let Some((act, _)) = menu.main_hits.iter().find(|(_, r)| r.contains(pos)) {
-            return MenuClickHit::Action(act.clone());
-        }
-        return MenuClickHit::InsideNonClickable;
-    }
-    MenuClickHit::Outside
-}
-
-/// Maps a keyboard event to a `ShortcutAction`, handling Option/AltGr symbol layouts safely.
+/// Maps a keyboard event to an `AppAction`, handling Option/AltGr symbol layouts safely.
 fn map_key_to_action(
     logical_key: &Key,
     physical_key: PhysicalKey,
     modifiers: ModifiersState,
-) -> Option<ShortcutAction> {
+) -> Option<AppAction> {
     let super_key = modifiers.super_key();
     let ctrl = modifiers.control_key();
     let alt = modifiers.alt_key();
@@ -114,24 +80,20 @@ fn map_key_to_action(
     let symbol_safe = !super_key && !(ctrl && !alt);
 
     let from_logical = match logical_key {
-        Key::Named(NamedKey::Escape) => Some(ShortcutAction::Escape),
-        Key::Named(NamedKey::ArrowRight) if !cmd_or_ctrl && !alt => {
-            Some(ShortcutAction::NextMonitor)
-        }
-        Key::Named(NamedKey::ArrowLeft) if !cmd_or_ctrl && !alt => {
-            Some(ShortcutAction::PrevMonitor)
-        }
+        Key::Named(NamedKey::Escape) => Some(AppAction::Escape),
+        Key::Named(NamedKey::ArrowRight) if !cmd_or_ctrl && !alt => Some(AppAction::NextMonitor),
+        Key::Named(NamedKey::ArrowLeft) if !cmd_or_ctrl && !alt => Some(AppAction::PrevMonitor),
         Key::Named(NamedKey::ArrowUp | NamedKey::PageUp) if !cmd_or_ctrl && !alt => {
-            Some(ShortcutAction::FasterRate)
+            Some(AppAction::FasterRate)
         }
         Key::Named(NamedKey::ArrowDown | NamedKey::PageDown) if !cmd_or_ctrl && !alt => {
-            Some(ShortcutAction::SlowerRate)
+            Some(AppAction::SlowerRate)
         }
-        Key::Named(NamedKey::Space) if !cmd_or_ctrl && !alt => Some(ShortcutAction::TogglePause),
+        Key::Named(NamedKey::Space) if !cmd_or_ctrl && !alt => Some(AppAction::TogglePause),
         Key::Character(s) => {
             let lower = s.to_ascii_lowercase();
             if cmd_or_ctrl && shift && lower == "r" {
-                Some(ShortcutAction::ResetSettings)
+                Some(AppAction::ResetSettings)
             } else if symbol_safe
                 && matches!(
                     s.as_str(),
@@ -139,32 +101,32 @@ fn map_key_to_action(
                 )
             {
                 match s.as_str() {
-                    "[" | "," => Some(ShortcutAction::DecreaseOpacity),
-                    "]" | "." => Some(ShortcutAction::IncreaseOpacity),
-                    "+" | "=" => Some(ShortcutAction::ScaleUp),
-                    "-" | "_" => Some(ShortcutAction::ScaleDown),
-                    "?" => Some(ShortcutAction::ToggleHelp),
+                    "[" | "," => Some(AppAction::DecreaseOpacity),
+                    "]" | "." => Some(AppAction::IncreaseOpacity),
+                    "+" | "=" => Some(AppAction::ScaleUp),
+                    "-" | "_" => Some(AppAction::ScaleDown),
+                    "?" => Some(AppAction::ToggleHelp),
                     _ => None,
                 }
             } else if !cmd_or_ctrl && !alt {
                 match lower.as_str() {
-                    "0" => Some(ShortcutAction::ResetScale),
-                    "1" => Some(ShortcutAction::SelectMonitor(0)),
-                    "2" => Some(ShortcutAction::SelectMonitor(1)),
-                    "3" => Some(ShortcutAction::SelectMonitor(2)),
-                    "4" => Some(ShortcutAction::SelectMonitor(3)),
-                    "5" => Some(ShortcutAction::SelectMonitor(4)),
-                    "6" => Some(ShortcutAction::SelectMonitor(5)),
-                    "7" => Some(ShortcutAction::SelectMonitor(6)),
-                    "8" => Some(ShortcutAction::SelectMonitor(7)),
-                    "9" => Some(ShortcutAction::SelectMonitor(8)),
-                    "t" => Some(ShortcutAction::ToggleTopMost),
-                    "b" => Some(ShortcutAction::ToggleBorderless),
-                    "a" => Some(ShortcutAction::ToggleAspectLock),
-                    "x" => Some(ShortcutAction::ToggleClickThrough),
-                    "c" => Some(ShortcutAction::ToggleCropMode),
-                    "r" if !shift => Some(ShortcutAction::RefreshMonitors),
-                    "h" => Some(ShortcutAction::ToggleHelp),
+                    "0" => Some(AppAction::ResetScale),
+                    "1" => Some(AppAction::SelectMonitor(0)),
+                    "2" => Some(AppAction::SelectMonitor(1)),
+                    "3" => Some(AppAction::SelectMonitor(2)),
+                    "4" => Some(AppAction::SelectMonitor(3)),
+                    "5" => Some(AppAction::SelectMonitor(4)),
+                    "6" => Some(AppAction::SelectMonitor(5)),
+                    "7" => Some(AppAction::SelectMonitor(6)),
+                    "8" => Some(AppAction::SelectMonitor(7)),
+                    "9" => Some(AppAction::SelectMonitor(8)),
+                    "t" => Some(AppAction::ToggleTopMost),
+                    "b" => Some(AppAction::ToggleBorderless),
+                    "a" => Some(AppAction::ToggleAspectLock),
+                    "x" => Some(AppAction::ToggleClickThrough),
+                    "c" => Some(AppAction::ToggleCropMode),
+                    "r" if !shift => Some(AppAction::RefreshMonitors),
+                    "h" => Some(AppAction::ToggleHelp),
                     _ => None,
                 }
             } else {
@@ -180,9 +142,9 @@ fn map_key_to_action(
 
     if !cmd_or_ctrl && !alt {
         match physical_key {
-            PhysicalKey::Code(KeyCode::NumpadAdd) => Some(ShortcutAction::ScaleUp),
-            PhysicalKey::Code(KeyCode::NumpadSubtract) => Some(ShortcutAction::ScaleDown),
-            PhysicalKey::Code(KeyCode::Numpad0) => Some(ShortcutAction::ResetScale),
+            PhysicalKey::Code(KeyCode::NumpadAdd) => Some(AppAction::ScaleUp),
+            PhysicalKey::Code(KeyCode::NumpadSubtract) => Some(AppAction::ScaleDown),
+            PhysicalKey::Code(KeyCode::Numpad0) => Some(AppAction::ResetScale),
             _ => None,
         }
     } else {
@@ -210,7 +172,6 @@ struct App {
     hovered_chip: Option<ChipKind>,
     is_dark: bool,
     minimized: bool,
-    dirty: bool,
     last_opacity_key: Option<(u32, bool)>,
 }
 
@@ -241,13 +202,18 @@ impl App {
             hovered_chip: None,
             is_dark: true,
             minimized: false,
-            dirty: true,
             last_opacity_key: None,
         }
     }
 
+    fn request_redraw(&self) {
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+    }
+
     fn replace_latest_frame(&mut self, next: Option<CapturedFrame>) {
-        if let Some(prev) = self.latest_frame.replace_or_take(next) {
+        if let Some(prev) = std::mem::replace(&mut self.latest_frame, next) {
             self.frame_pool.recycle(prev.pixels);
         }
     }
@@ -335,10 +301,7 @@ impl App {
             self.sync_capture_target();
         }
         if need_redraw {
-            self.dirty = true;
-            if let Some(w) = &self.window {
-                w.request_redraw();
-            }
+            self.request_redraw();
         }
     }
 
@@ -412,7 +375,6 @@ impl App {
         let Some(win) = &self.window else {
             return;
         };
-        let pos = self.cursor_pos;
         if let Some(menu) = &self.menu {
             let over_clickable = menu.hovered_sub.is_some()
                 || menu.hovered_main.is_some()
@@ -433,9 +395,13 @@ impl App {
         } else if self.hovered_chip.is_some() {
             CursorIcon::Pointer
         } else if self.core.config.borderless {
-            hit_test_resize_edge(pos, Rect::new(0.0, 0.0, log_w, log_h), RESIZE_BORDER)
-                .map(edge_to_cursor)
-                .unwrap_or(CursorIcon::Default)
+            hit_test_resize_edge(
+                self.cursor_pos,
+                Rect::new(0.0, 0.0, log_w, log_h),
+                RESIZE_BORDER,
+            )
+            .map(edge_to_cursor)
+            .unwrap_or(CursorIcon::Default)
         } else {
             CursorIcon::Default
         };
@@ -448,85 +414,46 @@ impl App {
                 .menu
                 .as_ref()
                 .is_some_and(|m| m.kind == MenuKind::Popup(sub_kind));
-            if same_open {
-                self.menu = None;
+            self.menu = if same_open {
+                None
             } else {
-                self.menu = Some(ContextMenuState::popup(
+                Some(ContextMenuState::popup(
                     sub_kind,
                     chip_rect.x,
                     chip_rect.y - 2.0,
-                ));
-            }
+                ))
+            };
             self.update_cursor();
-            self.dirty = true;
-            if let Some(w) = &self.window {
-                w.request_redraw();
-            }
+            self.request_redraw();
             return;
         }
 
         self.menu = None;
-        let mut cmds = Vec::new();
-        match chip {
-            ChipKind::Paused => self.core.toggle_pause(&mut cmds),
-            ChipKind::Cropped => self.core.reset_crop(&mut cmds),
-            ChipKind::TopMost => self.core.toggle_top_most(&mut cmds),
-            ChipKind::Aspect => self.core.toggle_aspect_lock(&mut cmds),
-            ChipKind::Version => cmds.push(HostCommand::OpenUrl(RELEASES_URL)),
-            ChipKind::Help => self.core.toggle_help(&mut cmds),
-            ChipKind::Screen | ChipKind::Scale | ChipKind::Rate | ChipKind::Opacity => {}
+        if let Some(action) = chip_action(chip) {
+            let mut cmds = Vec::new();
+            self.core.handle_action(action, &mut cmds);
+            self.apply_commands(cmds);
         }
-        self.apply_commands(cmds);
         self.update_cursor();
     }
 
-    fn handle_menu_action(&mut self, action: MenuAction) {
-        let mut cmds = Vec::new();
-        match action {
-            MenuAction::Submenu(kind) => {
+    fn handle_menu_target(&mut self, target: MenuTarget) {
+        match target {
+            MenuTarget::Submenu(kind) => {
                 if let Some(m) = &mut self.menu {
                     m.open_submenu = Some(kind);
                     m.hovered_sub = None;
                 }
-                self.dirty = true;
-                if let Some(w) = &self.window {
-                    w.request_redraw();
-                }
-                return;
+                self.request_redraw();
             }
-            MenuAction::SelectMonitor(idx) => self.core.select_monitor(idx, &mut cmds),
-            MenuAction::RefreshMonitors => {
-                self.core
-                    .handle_action(ShortcutAction::RefreshMonitors, &mut cmds);
+            MenuTarget::Action(action) => {
+                self.menu = None;
+                let mut cmds = Vec::new();
+                self.core.handle_action(action, &mut cmds);
+                self.apply_commands(cmds);
+                self.update_cursor();
             }
-            MenuAction::SetRate(idx) => self.core.set_refresh_index(idx, &mut cmds),
-            MenuAction::ScaleUp => self.core.adjust_scale(-SCALE_STEP, &mut cmds),
-            MenuAction::ScaleDown => self.core.adjust_scale(SCALE_STEP, &mut cmds),
-            MenuAction::ResetScale => self.core.reset_scale(&mut cmds),
-            MenuAction::SetScaleTenths(t) => self.core.set_scale(t as f32 / 10.0, &mut cmds),
-            MenuAction::TogglePause => self.core.toggle_pause(&mut cmds),
-            MenuAction::ToggleCropMode => self.core.toggle_crop_mode(&mut cmds),
-            MenuAction::ResetCrop => self.core.reset_crop(&mut cmds),
-            MenuAction::ToggleTopMost => self.core.toggle_top_most(&mut cmds),
-            MenuAction::ToggleBorderless => self.core.toggle_borderless(&mut cmds),
-            MenuAction::ToggleAspectLock => self.core.toggle_aspect_lock(&mut cmds),
-            MenuAction::ToggleClickThrough => {
-                self.core
-                    .set_click_through(!self.core.click_through, &mut cmds);
-            }
-            MenuAction::SetOpacityPct(pct) => {
-                self.core.set_opacity(pct as f32 / 100.0, &mut cmds);
-            }
-            MenuAction::ToggleSave => {
-                self.core
-                    .set_save_settings(!self.core.can_save(), &mut cmds);
-            }
-            MenuAction::ResetSettings => self.core.reset_settings(&mut cmds),
-            MenuAction::ShowHelp => self.core.set_show_help(true, &mut cmds),
         }
-        self.menu = None;
-        self.apply_commands(cmds);
-        self.update_cursor();
     }
 
     fn redraw(&mut self) {
@@ -565,7 +492,6 @@ impl App {
             self.menu.as_mut(),
         );
         let _ = buf.present();
-        self.dirty = false;
     }
 
     fn next_control_flow(&self) -> ControlFlow {
@@ -576,16 +502,6 @@ impl App {
         } else {
             ControlFlow::Wait
         }
-    }
-}
-
-trait OptionReplaceExt<T> {
-    fn replace_or_take(&mut self, next: Option<T>) -> Option<T>;
-}
-
-impl<T> OptionReplaceExt<T> for Option<T> {
-    fn replace_or_take(&mut self, next: Option<T>) -> Option<T> {
-        std::mem::replace(self, next)
     }
 }
 
@@ -662,10 +578,7 @@ impl ApplicationHandler<AppEvent> for App {
         self.surface = Some(surface);
         self.surface_size = (0, 0);
         self.worker = Some(worker);
-        self.dirty = true;
-        if let Some(w) = &self.window {
-            w.request_redraw();
-        }
+        self.request_redraw();
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
@@ -734,10 +647,7 @@ impl ApplicationHandler<AppEvent> for App {
                 if let Some(w) = &self.window {
                     platform::set_windows_dark_titlebar(w, self.is_dark);
                 }
-                self.dirty = true;
-                if let Some(w) = &self.window {
-                    w.request_redraw();
-                }
+                self.request_redraw();
             }
             WindowEvent::Focused(focused) => {
                 let mut cmds = Vec::new();
@@ -767,10 +677,7 @@ impl ApplicationHandler<AppEvent> for App {
                     need_redraw = true;
                 }
                 if need_redraw {
-                    self.dirty = true;
-                    if let Some(w) = &self.window {
-                        w.request_redraw();
-                    }
+                    self.request_redraw();
                 }
             }
             WindowEvent::Resized(phys) => {
@@ -805,10 +712,7 @@ impl ApplicationHandler<AppEvent> for App {
                         &mut cmds,
                     );
                     self.apply_commands(cmds);
-                    self.dirty = true;
-                    if let Some(w) = &self.window {
-                        w.request_redraw();
-                    }
+                    self.request_redraw();
                 }
             }
             WindowEvent::Moved(pos) => {
@@ -833,10 +737,7 @@ impl ApplicationHandler<AppEvent> for App {
                     if matches!(event.logical_key, Key::Named(NamedKey::Escape)) {
                         self.menu = None;
                         self.update_cursor();
-                        self.dirty = true;
-                        if let Some(w) = &self.window {
-                            w.request_redraw();
-                        }
+                        self.request_redraw();
                     }
                     return;
                 }
@@ -865,15 +766,16 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let Some(win) = &self.window else {
-                    return;
+                let (pos, log_h) = {
+                    let Some(win) = &self.window else {
+                        return;
+                    };
+                    let scale = win.scale_factor().max(0.5) as f32;
+                    let pos = Point::new(position.x as f32 / scale, position.y as f32 / scale);
+                    let log_h = win.inner_size().height as f32 / scale;
+                    (pos, log_h)
                 };
-                let scale = win.scale_factor().max(0.5) as f32;
-                let pos = Point::new(position.x as f32 / scale, position.y as f32 / scale);
                 self.cursor_pos = pos;
-                let phys = win.inner_size();
-                let log_w = phys.width as f32 / scale;
-                let log_h = phys.height as f32 / scale;
                 let mut need_redraw = false;
 
                 if let Some(menu) = &mut self.menu {
@@ -895,45 +797,25 @@ impl ApplicationHandler<AppEvent> for App {
                         }
                         if let Some(open_k) = menu.open_submenu {
                             menu.hovered_main = menu.main_hits.iter().position(
-                                |(a, _)| matches!(a, MenuAction::Submenu(k) if *k == open_k),
+                                |(t, _)| matches!(t, MenuTarget::Submenu(k) if *k == open_k),
                             );
                         }
                     } else {
                         let mut open_sub = menu.open_submenu;
-                        for (idx, (act, r)) in menu.main_hits.iter().enumerate() {
+                        for (idx, (target, r)) in menu.main_hits.iter().enumerate() {
                             if r.contains(pos) {
                                 menu.hovered_main = Some(idx);
                                 if menu.kind == MenuKind::Full {
-                                    if let MenuAction::Submenu(k) = act {
-                                        open_sub = Some(*k);
-                                    } else {
-                                        open_sub = None;
-                                    }
+                                    open_sub = match target {
+                                        MenuTarget::Submenu(k) => Some(*k),
+                                        MenuTarget::Action(_) => None,
+                                    };
                                 }
                                 break;
                             }
                         }
                         menu.open_submenu = open_sub;
                     }
-
-                    let chip = self
-                        .renderer
-                        .chip_hits
-                        .iter()
-                        .find(|(_, r)| r.contains(pos))
-                        .map(|(k, _)| *k);
-                    if chip != self.hovered_chip {
-                        self.hovered_chip = chip;
-                        need_redraw = true;
-                    }
-
-                    let over_clickable =
-                        menu.hovered_sub.is_some() || menu.hovered_main.is_some() || chip.is_some();
-                    win.set_cursor(if over_clickable {
-                        CursorIcon::Pointer
-                    } else {
-                        CursorIcon::Default
-                    });
 
                     if menu.open_submenu != prev_open
                         || menu.hovered_main != prev_m
@@ -954,28 +836,16 @@ impl ApplicationHandler<AppEvent> for App {
                             need_redraw = true;
                         }
                     }
-                    let chip = self.hit_chip(pos);
-                    if chip != self.hovered_chip {
-                        self.hovered_chip = chip;
-                        need_redraw = true;
-                    }
-                    let cursor = if self.core.crop_mode || self.modifiers.shift_key() {
-                        CursorIcon::Crosshair
-                    } else if chip.is_some() {
-                        CursorIcon::Pointer
-                    } else if self.core.config.borderless {
-                        hit_test_resize_edge(pos, Rect::new(0.0, 0.0, log_w, log_h), RESIZE_BORDER)
-                            .map(edge_to_cursor)
-                            .unwrap_or(CursorIcon::Default)
-                    } else {
-                        CursorIcon::Default
-                    };
-                    win.set_cursor(cursor);
                 }
 
+                let chip = self.hit_chip(pos);
+                if chip != self.hovered_chip {
+                    self.hovered_chip = chip;
+                    need_redraw = true;
+                }
+                self.update_cursor();
                 if need_redraw {
-                    self.dirty = true;
-                    win.request_redraw();
+                    self.request_redraw();
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -984,10 +854,7 @@ impl ApplicationHandler<AppEvent> for App {
                     // Right-click anywhere (preview or status bar) opens the full context menu.
                     self.menu = Some(ContextMenuState::full(pos.x, pos.y));
                     self.update_cursor();
-                    self.dirty = true;
-                    if let Some(w) = &self.window {
-                        w.request_redraw();
-                    }
+                    self.request_redraw();
                     return;
                 }
 
@@ -996,8 +863,8 @@ impl ApplicationHandler<AppEvent> for App {
                     // Context / popup menu click handling (submenu takes precedence).
                     if let Some(menu) = self.menu.clone() {
                         match hit_test_menu_click(&menu, pos) {
-                            MenuClickHit::Action(act) => {
-                                self.handle_menu_action(act);
+                            MenuClickHit::Target(target) => {
+                                self.handle_menu_target(target);
                                 return;
                             }
                             MenuClickHit::InsideNonClickable => {
@@ -1013,10 +880,7 @@ impl ApplicationHandler<AppEvent> for App {
                         }
                         self.menu = None;
                         self.update_cursor();
-                        self.dirty = true;
-                        if let Some(w) = &self.window {
-                            w.request_redraw();
-                        }
+                        self.request_redraw();
                         return;
                     }
 
@@ -1049,10 +913,7 @@ impl ApplicationHandler<AppEvent> for App {
                         let p = clamp_point(pos, fit);
                         self.core.crop_drag_start = Some(p);
                         self.core.crop_drag_current = Some(p);
-                        self.dirty = true;
-                        if let Some(w) = &self.window {
-                            w.request_redraw();
-                        }
+                        self.request_redraw();
                         return;
                     }
 
@@ -1123,7 +984,7 @@ mod tests {
                 PhysicalKey::Code(KeyCode::ArrowUp),
                 none
             ),
-            Some(ShortcutAction::FasterRate)
+            Some(AppAction::FasterRate)
         );
         assert_eq!(
             map_key_to_action(
@@ -1131,7 +992,7 @@ mod tests {
                 PhysicalKey::Code(KeyCode::ArrowDown),
                 none
             ),
-            Some(ShortcutAction::SlowerRate)
+            Some(AppAction::SlowerRate)
         );
         assert_eq!(
             map_key_to_action(
@@ -1139,7 +1000,7 @@ mod tests {
                 PhysicalKey::Code(KeyCode::PageUp),
                 none
             ),
-            Some(ShortcutAction::FasterRate)
+            Some(AppAction::FasterRate)
         );
         assert_eq!(
             map_key_to_action(
@@ -1147,7 +1008,7 @@ mod tests {
                 PhysicalKey::Code(KeyCode::PageDown),
                 none
             ),
-            Some(ShortcutAction::SlowerRate)
+            Some(AppAction::SlowerRate)
         );
         assert_eq!(
             map_key_to_action(
@@ -1155,7 +1016,7 @@ mod tests {
                 PhysicalKey::Code(KeyCode::Space),
                 none
             ),
-            Some(ShortcutAction::TogglePause)
+            Some(AppAction::TogglePause)
         );
         assert_eq!(
             map_key_to_action(
@@ -1163,7 +1024,7 @@ mod tests {
                 PhysicalKey::Code(KeyCode::Equal),
                 none
             ),
-            Some(ShortcutAction::ScaleUp)
+            Some(AppAction::ScaleUp)
         );
         assert_eq!(
             map_key_to_action(
@@ -1171,7 +1032,7 @@ mod tests {
                 PhysicalKey::Code(KeyCode::Equal),
                 none
             ),
-            Some(ShortcutAction::ScaleUp)
+            Some(AppAction::ScaleUp)
         );
         assert_eq!(
             map_key_to_action(
@@ -1179,7 +1040,7 @@ mod tests {
                 PhysicalKey::Code(KeyCode::Minus),
                 none
             ),
-            Some(ShortcutAction::ScaleDown)
+            Some(AppAction::ScaleDown)
         );
         assert_eq!(
             map_key_to_action(
@@ -1187,7 +1048,7 @@ mod tests {
                 PhysicalKey::Code(KeyCode::Digit0),
                 none
             ),
-            Some(ShortcutAction::ResetScale)
+            Some(AppAction::ResetScale)
         );
         assert_eq!(
             map_key_to_action(
@@ -1195,7 +1056,7 @@ mod tests {
                 PhysicalKey::Code(KeyCode::Digit3),
                 none
             ),
-            Some(ShortcutAction::SelectMonitor(2))
+            Some(AppAction::SelectMonitor(2))
         );
         assert_eq!(
             map_key_to_action(
@@ -1203,7 +1064,7 @@ mod tests {
                 PhysicalKey::Code(KeyCode::Comma),
                 none
             ),
-            Some(ShortcutAction::DecreaseOpacity)
+            Some(AppAction::DecreaseOpacity)
         );
         assert_eq!(
             map_key_to_action(
@@ -1211,7 +1072,7 @@ mod tests {
                 PhysicalKey::Code(KeyCode::Period),
                 none
             ),
-            Some(ShortcutAction::IncreaseOpacity)
+            Some(AppAction::IncreaseOpacity)
         );
 
         // macOS Option+5 -> `[` (ALT modifier set)
@@ -1222,7 +1083,7 @@ mod tests {
                 PhysicalKey::Code(KeyCode::Digit5),
                 mac_opt
             ),
-            Some(ShortcutAction::DecreaseOpacity)
+            Some(AppAction::DecreaseOpacity)
         );
         // Windows AltGr+9 -> `]` (CONTROL + ALT set)
         let win_altgr = ModifiersState::CONTROL | ModifiersState::ALT;
@@ -1232,7 +1093,7 @@ mod tests {
                 PhysicalKey::Code(KeyCode::Digit9),
                 win_altgr
             ),
-            Some(ShortcutAction::IncreaseOpacity)
+            Some(AppAction::IncreaseOpacity)
         );
         // Plain Ctrl+[ must NOT trigger opacity shortcut
         assert_eq!(
@@ -1251,7 +1112,7 @@ mod tests {
                 PhysicalKey::Code(KeyCode::KeyR),
                 reset_mods
             ),
-            Some(ShortcutAction::ResetSettings)
+            Some(AppAction::ResetSettings)
         );
         // Modified arrows must not hijack OS/WM shortcuts (e.g. Ctrl+Right Spaces, Alt+Up)
         assert_eq!(
@@ -1269,41 +1130,6 @@ mod tests {
                 ModifiersState::ALT
             ),
             None
-        );
-    }
-
-    #[test]
-    fn hit_test_menu_click_occludes_main_menu_and_ignores_disabled_rows() {
-        let mut menu = ContextMenuState::full(10.0, 10.0);
-        menu.main_rect = Rect::new(10.0, 10.0, 180.0, 200.0);
-        menu.main_hits = vec![(
-            MenuAction::ToggleTopMost,
-            Rect::new(13.0, 50.0, 174.0, 21.0),
-        )];
-        // Overlapping submenu covers (100..220, 40..100), with an active row at y=75..96
-        // and non-clickable separator/disabled space at y=50..70 (directly over main's TopMost).
-        menu.sub_rect = Some(Rect::new(100.0, 40.0, 120.0, 60.0));
-        menu.sub_hits = vec![(MenuAction::SetRate(0), Rect::new(103.0, 75.0, 114.0, 21.0))];
-
-        // Clicking inside overlapping submenu's non-clickable area must NOT leak to main's TopMost.
-        assert_eq!(
-            hit_test_menu_click(&menu, Point::new(120.0, 60.0)),
-            MenuClickHit::InsideNonClickable
-        );
-        // Clicking submenu item hits submenu action.
-        assert_eq!(
-            hit_test_menu_click(&menu, Point::new(120.0, 82.0)),
-            MenuClickHit::Action(MenuAction::SetRate(0))
-        );
-        // Clicking non-clickable space in main menu (disabled row/separator) keeps menu open.
-        assert_eq!(
-            hit_test_menu_click(&menu, Point::new(40.0, 120.0)),
-            MenuClickHit::InsideNonClickable
-        );
-        // Clicking outside both rects dismisses menu.
-        assert_eq!(
-            hit_test_menu_click(&menu, Point::new(260.0, 180.0)),
-            MenuClickHit::Outside
         );
     }
 }

@@ -5,8 +5,8 @@ mod capture;
 mod config;
 mod crop;
 mod platform;
-mod renderer;
 mod state;
+mod ui;
 
 use crate::config::{AppConfig, CliOptions};
 

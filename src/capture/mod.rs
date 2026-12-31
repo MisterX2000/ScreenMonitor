@@ -1,10 +1,11 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::crop::CropRect;
-use crate::state::MonitorInfo;
+use crate::state::{MonitorInfo, update_fps_ema};
 
 #[cfg(target_os = "linux")]
 mod linux_wayland;
@@ -85,6 +86,130 @@ pub struct CaptureTarget {
     pub own_window_number: isize,
 }
 
+/// Shared synchronization, shutdown flag, and lock-free FPS readout for all capture workers.
+pub struct WorkerControl {
+    pub(crate) target: Mutex<CaptureTarget>,
+    pub(crate) cvar: Condvar,
+    shutdown: AtomicBool,
+    fps_bits: AtomicU32,
+}
+
+impl WorkerControl {
+    pub fn new(initial: CaptureTarget) -> Arc<Self> {
+        Arc::new(Self {
+            target: Mutex::new(initial),
+            cvar: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+            fps_bits: AtomicU32::new(0.0_f32.to_bits()),
+        })
+    }
+
+    pub fn update(&self, f: impl FnOnce(&mut CaptureTarget)) {
+        let mut t = self.target.lock();
+        f(&mut t);
+        self.cvar.notify_all();
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Relaxed);
+        self.cvar.notify_all();
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        self.shutdown.load(Ordering::Relaxed)
+    }
+
+    pub fn actual_fps(&self) -> f32 {
+        f32::from_bits(self.fps_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn store_fps(&self, fps: f32) {
+        self.fps_bits.store(fps.to_bits(), Ordering::Relaxed);
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn snapshot_target(&self) -> CaptureTarget {
+        self.target.lock().clone()
+    }
+
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn wait_until_active_with(&self, mut on_pause: impl FnMut()) -> Option<CaptureTarget> {
+        let mut t = self.target.lock();
+        while t.paused && !self.is_shutdown() {
+            on_pause();
+            self.cvar.wait(&mut t);
+        }
+        if self.is_shutdown() {
+            return None;
+        }
+        let copy = t.clone();
+        t.refresh_monitors = false;
+        Some(copy)
+    }
+
+    #[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+    pub fn wait_until_active(&self) -> Option<CaptureTarget> {
+        self.wait_until_active_with(|| {})
+    }
+
+    pub fn wait_for(&self, dur: Duration) {
+        let mut t = self.target.lock();
+        if self.is_shutdown() || t.refresh_monitors {
+            return;
+        }
+        let _ = self.cvar.wait_for(&mut t, dur);
+    }
+
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn wait_until_changed(&self) {
+        let mut t = self.target.lock();
+        if !self.is_shutdown() && !t.refresh_monitors {
+            self.cvar.wait(&mut t);
+        }
+    }
+}
+
+/// Tracks instantaneous capture cadence with an EMA and publishes it atomically.
+pub struct FpsTracker {
+    last_frame: Option<Instant>,
+    ema: f32,
+}
+
+impl FpsTracker {
+    pub const fn new() -> Self {
+        Self {
+            last_frame: None,
+            ema: 0.0,
+        }
+    }
+
+    pub fn record_frame(&mut self, control: &WorkerControl) -> Instant {
+        let now = Instant::now();
+        if let Some(prev) = self.last_frame {
+            self.ema = update_fps_ema(self.ema, now.duration_since(prev).as_secs_f32());
+            control.store_fps(self.ema);
+        }
+        self.last_frame = Some(now);
+        now
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub fn last_frame(&self) -> Option<Instant> {
+        self.last_frame
+    }
+}
+
+/// Computes an XXH3 content hash including frame dimensions for unchanged-frame skipping.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub fn frame_hash(bytes: &[u8], w: u32, h: u32) -> u64 {
+    use xxhash_rust::xxh3::Xxh3;
+    let mut hsh = Xxh3::new();
+    hsh.update(&w.to_le_bytes());
+    hsh.update(&h.to_le_bytes());
+    hsh.update(bytes);
+    hsh.digest()
+}
+
 /// Display scanout rotation relative to upright desktop coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
@@ -93,6 +218,21 @@ pub enum DisplayRotation {
     Rotate90,
     Rotate180,
     Rotate270,
+}
+
+/// Computes the pair of source indices for a 2×2 box-average sample along one axis.
+#[inline]
+pub fn box_sample_pair(
+    dst_idx: usize,
+    src_start: usize,
+    src_len: usize,
+    dst_len: usize,
+) -> (usize, usize) {
+    let max_idx = src_start + src_len - 1;
+    let denom = dst_len * 4;
+    let a = (src_start + ((dst_idx * 4 + 1) * src_len) / denom).min(max_idx);
+    let b = (src_start + ((dst_idx * 4 + 3) * src_len) / denom).min(max_idx);
+    (a, b)
 }
 
 /// Fast SWAR 4-pixel average for packed `0x00RRGGBB` pixels with round-to-nearest.
@@ -203,20 +343,16 @@ pub fn pack_bgra_region(
     }
 
     if sw > dw || sh > dh {
-        let max_sx = src_x + sw - 1;
-        let max_sy = src_y + sh - 1;
         for dy in 0..dh {
-            let sy0 = (src_y + ((dy * 4 + 1) * sh) / (dh * 4)).min(max_sy);
-            let sy1 = (src_y + ((dy * 4 + 3) * sh) / (dh * 4)).min(max_sy);
+            let (sy0, sy1) = box_sample_pair(dy, src_y, sh, dh);
             let row0 = sy0.saturating_mul(src_stride);
             let row1 = sy1.saturating_mul(src_stride);
             for dx in 0..dw {
-                let sx0 = (src_x + ((dx * 4 + 1) * sw) / (dw * 4)).min(max_sx) * 4;
-                let sx1 = (src_x + ((dx * 4 + 3) * sw) / (dw * 4)).min(max_sx) * 4;
-                let p00 = read_pixel_rgb(src, row0 + sx0, is_rgba);
-                let p10 = read_pixel_rgb(src, row0 + sx1, is_rgba);
-                let p01 = read_pixel_rgb(src, row1 + sx0, is_rgba);
-                let p11 = read_pixel_rgb(src, row1 + sx1, is_rgba);
+                let (x0, x1) = box_sample_pair(dx, src_x, sw, dw);
+                let p00 = read_pixel_rgb(src, row0 + x0 * 4, is_rgba);
+                let p10 = read_pixel_rgb(src, row0 + x1 * 4, is_rgba);
+                let p01 = read_pixel_rgb(src, row1 + x0 * 4, is_rgba);
+                let p11 = read_pixel_rgb(src, row1 + x1 * 4, is_rgba);
                 out.push(avg4_rgb(p00, p10, p01, p11));
             }
         }
@@ -279,14 +415,10 @@ pub fn pack_bgra_region_rotated(
     };
 
     if ow > dw || oh > dh {
-        let max_ox = ow - 1;
-        let max_oy = oh - 1;
         for dy in 0..dh {
-            let oy0 = (((dy * 4 + 1) * oh) / (dh * 4)).min(max_oy);
-            let oy1 = (((dy * 4 + 3) * oh) / (dh * 4)).min(max_oy);
+            let (oy0, oy1) = box_sample_pair(dy, 0, oh, dh);
             for dx in 0..dw {
-                let ox0 = (((dx * 4 + 1) * ow) / (dw * 4)).min(max_ox);
-                let ox1 = (((dx * 4 + 3) * ow) / (dw * 4)).min(max_ox);
+                let (ox0, ox1) = box_sample_pair(dx, 0, ow, dw);
                 let p00 = sample_oriented(ox0, oy0);
                 let p10 = sample_oriented(ox1, oy0);
                 let p01 = sample_oriented(ox0, oy1);
@@ -305,19 +437,20 @@ pub fn pack_bgra_region_rotated(
     }
 }
 
-pub struct CaptureWorker {
-    #[cfg(target_os = "macos")]
-    inner: macos::MacCaptureWorker,
-    #[cfg(target_os = "windows")]
-    inner: windows::WinCaptureWorker,
-    #[cfg(target_os = "linux")]
-    inner: LinuxInner,
-}
-
+#[cfg(target_os = "macos")]
+type PlatformWorker = macos::MacCaptureWorker;
+#[cfg(target_os = "windows")]
+type PlatformWorker = windows::WinCaptureWorker;
 #[cfg(target_os = "linux")]
-enum LinuxInner {
+#[allow(dead_code)]
+enum PlatformWorker {
     X11(linux_x11::X11CaptureWorker),
     Wayland(linux_wayland::WaylandCaptureWorker),
+}
+
+pub struct CaptureWorker {
+    control: Arc<WorkerControl>,
+    _inner: PlatformWorker,
 }
 
 impl CaptureWorker {
@@ -328,63 +461,43 @@ impl CaptureWorker {
         pool: FramePool,
         on_event: Arc<dyn Fn(CaptureEvent) + Send + Sync>,
     ) -> Self {
+        let control = WorkerControl::new(initial);
         #[cfg(target_os = "macos")]
-        {
-            Self {
-                inner: macos::MacCaptureWorker::spawn(initial, pool, on_event),
-            }
-        }
+        let inner = macos::MacCaptureWorker::spawn(Arc::clone(&control), pool, on_event);
         #[cfg(target_os = "windows")]
-        {
-            Self {
-                inner: windows::WinCaptureWorker::spawn(initial, pool, on_event),
-            }
-        }
+        let inner = windows::WinCaptureWorker::spawn(Arc::clone(&control), pool, on_event);
         #[cfg(target_os = "linux")]
-        {
+        let inner = {
             let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
                 || std::env::var("XDG_SESSION_TYPE")
                     .is_ok_and(|s| s.eq_ignore_ascii_case("wayland"));
-            let inner = if is_wayland {
-                LinuxInner::Wayland(linux_wayland::WaylandCaptureWorker::spawn(
+            if is_wayland {
+                PlatformWorker::Wayland(linux_wayland::WaylandCaptureWorker::spawn(
                     wayland_restore_token,
-                    initial,
+                    Arc::clone(&control),
                     pool,
                     on_event,
                 ))
             } else {
-                LinuxInner::X11(linux_x11::X11CaptureWorker::spawn(initial, pool, on_event))
-            };
-            Self { inner }
+                PlatformWorker::X11(linux_x11::X11CaptureWorker::spawn(
+                    Arc::clone(&control),
+                    pool,
+                    on_event,
+                ))
+            }
+        };
+        Self {
+            control,
+            _inner: inner,
         }
     }
 
     pub fn update(&self, f: impl FnOnce(&mut CaptureTarget)) {
-        #[cfg(target_os = "macos")]
-        self.inner.update(f);
-        #[cfg(target_os = "windows")]
-        self.inner.update(f);
-        #[cfg(target_os = "linux")]
-        match &self.inner {
-            LinuxInner::X11(w) => w.update(f),
-            LinuxInner::Wayland(w) => w.update(f),
-        }
+        self.control.update(f);
     }
 
     pub fn actual_fps(&self) -> f32 {
-        #[cfg(target_os = "macos")]
-        {
-            self.inner.actual_fps()
-        }
-        #[cfg(target_os = "windows")]
-        {
-            self.inner.actual_fps()
-        }
-        #[cfg(target_os = "linux")]
-        match &self.inner {
-            LinuxInner::X11(w) => w.actual_fps(),
-            LinuxInner::Wayland(w) => w.actual_fps(),
-        }
+        self.control.actual_fps()
     }
 }
 
@@ -411,7 +524,6 @@ mod tests {
 
     #[test]
     fn pack_bgra_region_downscales_with_box_average() {
-        // 2x2 BGRA: black, white, white, black -> average should be mid-gray (128, 128, 128).
         let bgra = [
             0, 0, 0, 255, // (0,0)
             255, 255, 255, 255, // (1,0)
@@ -425,9 +537,6 @@ mod tests {
 
     #[test]
     fn rotation_mapping_and_packing_all_orientations() {
-        // 3x2 scanout texture with unique RGB values at each (tx, ty):
-        // (0,0)=R1, (1,0)=R2, (2,0)=R3
-        // (0,1)=R4, (1,1)=R5, (2,1)=R6
         let mk = |r: u8| [0u8, 0, r, 255];
         let mut tex = Vec::new();
         for r in 1u8..=6 {
@@ -436,7 +545,6 @@ mod tests {
         let stride = 3 * 4;
         let mut out = Vec::new();
 
-        // Identity (3x2)
         pack_bgra_region_rotated(
             &tex,
             stride,
@@ -459,14 +567,6 @@ mod tests {
             ]
         );
 
-        // Rotate90 (90° CW to upright): oriented 2x3; (ox, oy) -> tex (oy, 1 - ox)
-        // Scanout:
-        //   1 2 3
-        //   4 5 6
-        // Rotated 90° CW:
-        //   4 1
-        //   5 2
-        //   6 3
         pack_bgra_region_rotated(
             &tex,
             stride,
@@ -489,7 +589,6 @@ mod tests {
             ]
         );
 
-        // Rotate180: oriented 3x2; reversed
         pack_bgra_region_rotated(
             &tex,
             stride,
@@ -512,11 +611,6 @@ mod tests {
             ]
         );
 
-        // Rotate270 (90° CCW to upright): oriented 2x3; (ox, oy) -> tex (2 - oy, ox)
-        // Scanout rotated 90° CCW:
-        //   3 6
-        //   2 5
-        //   1 4
         pack_bgra_region_rotated(
             &tex,
             stride,
@@ -539,8 +633,6 @@ mod tests {
             ]
         );
 
-        // Cropped Rotate90: oriented desktop 2x3 ([4,1 / 5,2 / 6,3]),
-        // crop (rx=1, ry=1, cw=1, ch=2) -> should yield [2, 3].
         let (tx, ty, tw, th) = map_crop_to_unrotated((1, 1, 1, 2), 2, 3, DisplayRotation::Rotate90);
         assert_eq!((tx, ty, tw, th), (1, 0, 2, 1));
         let crop_start = ty as usize * stride + tx as usize * 4;
@@ -556,8 +648,6 @@ mod tests {
         );
         assert_eq!(out, vec![0x0002_0000, 0x0003_0000]);
 
-        // Cropped Rotate270: oriented desktop 2x3 ([3,6 / 2,5 / 1,4]),
-        // crop (rx=1, ry=1, cw=1, ch=2) -> should yield [5, 4].
         let (tx, ty, tw, th) =
             map_crop_to_unrotated((1, 1, 1, 2), 2, 3, DisplayRotation::Rotate270);
         assert_eq!((tx, ty, tw, th), (0, 1, 2, 1));
@@ -574,8 +664,6 @@ mod tests {
         );
         assert_eq!(out, vec![0x0005_0000, 0x0004_0000]);
 
-        // Cropped Rotate180: oriented desktop 3x2 ([6,5,4 / 3,2,1]),
-        // crop (rx=1, ry=0, cw=2, ch=1) -> should yield [5, 4].
         let (tx, ty, tw, th) =
             map_crop_to_unrotated((1, 0, 2, 1), 3, 2, DisplayRotation::Rotate180);
         assert_eq!((tx, ty, tw, th), (0, 1, 2, 1));

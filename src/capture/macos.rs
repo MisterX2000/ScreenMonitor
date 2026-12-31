@@ -1,6 +1,6 @@
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -28,16 +28,17 @@ use objc2_screen_capture_kit::{
 };
 use parking_lot::{Condvar, Mutex};
 
-use crate::capture::{CaptureEvent, CaptureTarget, CapturedFrame, FramePool, pack_bgra_region};
+use crate::capture::{
+    CaptureEvent, CapturedFrame, FpsTracker, FramePool, WorkerControl, pack_bgra_region,
+};
 use crate::crop::CropRect;
-use crate::state::{MonitorInfo, fit_capture_size, resolve_monitor_index, update_fps_ema};
+use crate::state::{MonitorInfo, fit_capture_size, resolve_monitor_index};
 
 struct OutputIvars {
     on_event: Arc<dyn Fn(CaptureEvent) + Send + Sync>,
     pool: FramePool,
-    fps_bits: Arc<AtomicU32>,
-    last_time: Mutex<Option<Instant>>,
-    fps_ema: Mutex<f32>,
+    control: Arc<WorkerControl>,
+    fps_tracker: Mutex<FpsTracker>,
     paused: Arc<AtomicBool>,
     active: Arc<AtomicBool>,
     source_size: Mutex<[u32; 2]>,
@@ -106,15 +107,7 @@ define_class!(
                 return;
             }
 
-            let now = Instant::now();
-            let mut last = ivars.last_time.lock();
-            if let Some(prev) = *last {
-                let mut ema = ivars.fps_ema.lock();
-                *ema = update_fps_ema(*ema, now.duration_since(prev).as_secs_f32());
-                ivars.fps_bits.store(ema.to_bits(), Ordering::Relaxed);
-            }
-            *last = Some(now);
-            drop(last);
+            ivars.fps_tracker.lock().record_frame(&ivars.control);
 
             let source_size = *ivars.source_size.lock();
             let captured_crop = *ivars.captured_crop.lock();
@@ -142,7 +135,7 @@ impl StreamOutput {
     fn new(
         on_event: Arc<dyn Fn(CaptureEvent) + Send + Sync>,
         pool: FramePool,
-        fps_bits: Arc<AtomicU32>,
+        control: Arc<WorkerControl>,
         paused: Arc<AtomicBool>,
         active: Arc<AtomicBool>,
         source_size: [u32; 2],
@@ -151,9 +144,8 @@ impl StreamOutput {
         let this = Self::alloc().set_ivars(OutputIvars {
             on_event,
             pool,
-            fps_bits,
-            last_time: Mutex::new(None),
-            fps_ema: Mutex::new(0.0),
+            control,
+            fps_tracker: Mutex::new(FpsTracker::new()),
             paused,
             active,
             source_size: Mutex::new(source_size),
@@ -231,7 +223,7 @@ fn display_pixel_metrics(id: CGDirectDisplayID, w_pt: u32, h_pt: u32) -> (u32, u
 }
 
 struct ReconfigState {
-    control: Arc<(Mutex<CaptureTarget>, Condvar)>,
+    control: Arc<WorkerControl>,
     reconfig_pending: Arc<AtomicBool>,
 }
 
@@ -246,29 +238,21 @@ unsafe extern "C-unwind" fn display_reconfig_cb(
     // SAFETY: `user_info` stays allocated until `CGDisplayRemoveReconfigurationCallback` returns.
     let state = unsafe { &*(user_info as *const ReconfigState) };
     state.reconfig_pending.store(true, Ordering::Relaxed);
-    let (lock, cvar) = &*state.control;
-    let mut t = lock.lock();
-    t.refresh_monitors = true;
-    cvar.notify_all();
+    state.control.update(|t| t.refresh_monitors = true);
 }
 
 pub struct MacCaptureWorker {
-    control: Arc<(Mutex<CaptureTarget>, Condvar)>,
-    shutdown: Arc<AtomicBool>,
-    fps_bits: Arc<AtomicU32>,
+    control: Arc<WorkerControl>,
     reconfig_ctx: *mut ReconfigState,
     handle: Option<JoinHandle<()>>,
 }
 
 impl MacCaptureWorker {
     pub fn spawn(
-        initial: CaptureTarget,
+        control: Arc<WorkerControl>,
         pool: FramePool,
         on_event: Arc<dyn Fn(CaptureEvent) + Send + Sync>,
     ) -> Self {
-        let control = Arc::new((Mutex::new(initial), Condvar::new()));
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let fps_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
         let reconfig_pending = Arc::new(AtomicBool::new(false));
 
         // Register on the caller's (AppKit main) thread so CoreGraphics delivers display
@@ -287,31 +271,16 @@ impl MacCaptureWorker {
         }
 
         let c_ctrl = Arc::clone(&control);
-        let c_shut = Arc::clone(&shutdown);
-        let c_fps = Arc::clone(&fps_bits);
         let handle = thread::Builder::new()
             .name("mac-capture".to_string())
-            .spawn(move || mac_loop(c_ctrl, c_shut, c_fps, reconfig_pending, pool, on_event))
+            .spawn(move || mac_loop(c_ctrl, reconfig_pending, pool, on_event))
             .expect("failed to spawn macOS capture thread");
 
         Self {
             control,
-            shutdown,
-            fps_bits,
             reconfig_ctx,
             handle: Some(handle),
         }
-    }
-
-    pub fn update(&self, f: impl FnOnce(&mut CaptureTarget)) {
-        let (lock, cvar) = &*self.control;
-        let mut t = lock.lock();
-        f(&mut t);
-        cvar.notify_all();
-    }
-
-    pub fn actual_fps(&self) -> f32 {
-        f32::from_bits(self.fps_bits.load(Ordering::Relaxed))
     }
 }
 
@@ -328,8 +297,7 @@ impl Drop for MacCaptureWorker {
             }
             self.reconfig_ctx = std::ptr::null_mut();
         }
-        self.shutdown.store(true, Ordering::Relaxed);
-        self.control.1.notify_all();
+        self.control.request_shutdown();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -427,9 +395,7 @@ fn stop_stream(stream: Option<Retained<SCStream>>) {
 type StreamKey = (u32, u32, u32, u32, [u32; 4], [u32; 2], u64, bool);
 
 fn mac_loop(
-    control: Arc<(Mutex<CaptureTarget>, Condvar)>,
-    shutdown: Arc<AtomicBool>,
-    fps_bits: Arc<AtomicU32>,
+    control: Arc<WorkerControl>,
     reconfig_pending: Arc<AtomicBool>,
     pool: FramePool,
     on_event: Arc<dyn Fn(CaptureEvent) + Send + Sync>,
@@ -447,28 +413,16 @@ fn mac_loop(
     let mut active_stream_flag: Option<Arc<AtomicBool>> = None;
     let mut active_key: Option<StreamKey> = None;
 
-    while !shutdown.load(Ordering::Relaxed) {
-        let target = {
-            let (lock, cvar) = &*control;
-            let mut t = lock.lock();
-            while t.paused && !shutdown.load(Ordering::Relaxed) {
-                paused_flag.store(true, Ordering::Relaxed);
-                if let Some(flag) = active_stream_flag.take() {
-                    flag.store(false, Ordering::Relaxed);
-                }
-                stop_stream(active_stream.take());
-                active_output = None;
-                active_key = None;
-                cvar.wait(&mut t);
-            }
-            paused_flag.store(false, Ordering::Relaxed);
-            let copy = t.clone();
-            t.refresh_monitors = false;
-            copy
-        };
-        if shutdown.load(Ordering::Relaxed) {
-            break;
+    while let Some(target) = control.wait_until_active_with(|| {
+        paused_flag.store(true, Ordering::Relaxed);
+        if let Some(flag) = active_stream_flag.take() {
+            flag.store(false, Ordering::Relaxed);
         }
+        stop_stream(active_stream.take());
+        active_output = None;
+        active_key = None;
+    }) {
+        paused_flag.store(false, Ordering::Relaxed);
 
         if target.refresh_monitors || monitors.is_empty() {
             // Coalesce rapid CoreGraphics reconfiguration notifications with a real
@@ -478,9 +432,8 @@ fn mac_loop(
                 let start = Instant::now();
                 let hard_cap = start + Duration::from_millis(400);
                 let mut deadline = start + Duration::from_millis(150);
-                let (lock, cvar) = &*control;
-                let mut t = lock.lock();
-                while !shutdown.load(Ordering::Relaxed) {
+                let mut t = control.target.lock();
+                while !control.is_shutdown() {
                     if reconfig_pending.swap(false, Ordering::Relaxed) {
                         deadline = (Instant::now() + Duration::from_millis(120)).min(hard_cap);
                     }
@@ -488,9 +441,9 @@ fn mac_loop(
                     if rem.is_zero() {
                         break;
                     }
-                    let _ = cvar.wait_for(&mut t, rem);
+                    let _ = control.cvar.wait_for(&mut t, rem);
                 }
-                if shutdown.load(Ordering::Relaxed) {
+                if control.is_shutdown() {
                     break;
                 }
                 t.refresh_monitors = false;
@@ -507,20 +460,14 @@ fn mac_loop(
                 }
                 Err(err) => {
                     on_event(CaptureEvent::Error(Some(err)));
-                    let (lock, cvar) = &*control;
-                    let mut t = lock.lock();
-                    if !shutdown.load(Ordering::Relaxed) && !t.refresh_monitors {
-                        let _ = cvar.wait_for(&mut t, Duration::from_millis(1000));
-                    }
+                    control.wait_for(Duration::from_millis(1000));
                     continue;
                 }
             }
         }
 
         if monitors.is_empty() {
-            let (lock, cvar) = &*control;
-            let mut t = lock.lock();
-            let _ = cvar.wait_for(&mut t, Duration::from_millis(750));
+            control.wait_for(Duration::from_millis(750));
             continue;
         }
 
@@ -649,7 +596,7 @@ fn mac_loop(
                 let output = StreamOutput::new(
                     Arc::clone(&on_event),
                     pool.clone(),
-                    Arc::clone(&fps_bits),
+                    Arc::clone(&control),
                     Arc::clone(&paused_flag),
                     Arc::clone(&stream_active),
                     [mon.width, mon.height],
@@ -691,11 +638,7 @@ fn mac_loop(
         }
 
         // Sleep until configuration changes or shutdown (~0% CPU while stream runs!).
-        let (lock, cvar) = &*control;
-        let mut t = lock.lock();
-        if !shutdown.load(Ordering::Relaxed) && !t.refresh_monitors {
-            cvar.wait(&mut t);
-        }
+        control.wait_until_changed();
     }
 
     if let Some(flag) = active_stream_flag.take() {

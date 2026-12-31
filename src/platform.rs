@@ -1,39 +1,32 @@
 use winit::window::Window;
 
 #[cfg(target_os = "macos")]
-pub fn set_macos_window_opacity(window: &Window, opacity: f32) -> bool {
+fn macos_ns_window(window: &Window) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
     use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-    if let Ok(handle) = window.window_handle()
-        && let RawWindowHandle::AppKit(appkit) = handle.as_raw()
-    {
-        let ns_view_ptr = appkit.ns_view.as_ptr().cast::<objc2_app_kit::NSView>();
-        if !ns_view_ptr.is_null() {
-            // SAFETY: Called on the AppKit main thread while `window` owns this NSView.
-            let ns_window = unsafe { ns_view_ptr.as_ref() }.and_then(|v| v.window());
-            if let Some(ns_win) = ns_window {
-                ns_win.setAlphaValue(opacity.clamp(0.0, 1.0) as f64);
-                return true;
-            }
-        }
+    let handle = window.window_handle().ok()?;
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return None;
+    };
+    let ns_view_ptr = appkit.ns_view.as_ptr().cast::<objc2_app_kit::NSView>();
+    if ns_view_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: Called on the AppKit main thread while `window` owns this NSView.
+    unsafe { ns_view_ptr.as_ref() }.and_then(|v| v.window())
+}
+
+#[cfg(target_os = "macos")]
+pub fn set_macos_window_opacity(window: &Window, opacity: f32) -> bool {
+    if let Some(ns_win) = macos_ns_window(window) {
+        ns_win.setAlphaValue(opacity.clamp(0.0, 1.0) as f64);
+        return true;
     }
     false
 }
 
 #[cfg(target_os = "macos")]
 pub fn macos_window_number(window: &Window) -> isize {
-    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
-    if let Ok(handle) = window.window_handle()
-        && let RawWindowHandle::AppKit(appkit) = handle.as_raw()
-    {
-        let ns_view_ptr = appkit.ns_view.as_ptr().cast::<objc2_app_kit::NSView>();
-        if !ns_view_ptr.is_null() {
-            // SAFETY: Called on the AppKit main thread while `window` owns this NSView.
-            if let Some(ns_win) = unsafe { ns_view_ptr.as_ref() }.and_then(|v| v.window()) {
-                return ns_win.windowNumber();
-            }
-        }
-    }
-    0
+    macos_ns_window(window).map_or(0, |ns_win| ns_win.windowNumber())
 }
 
 #[cfg(target_os = "macos")]

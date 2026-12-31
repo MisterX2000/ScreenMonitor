@@ -221,6 +221,7 @@ pub struct MonitorInfo {
 }
 
 impl MonitorInfo {
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
     pub fn scale_factor(&self) -> f32 {
         (self.scale_factor_milli as f32 / 1000.0).max(0.5)
     }
@@ -239,7 +240,7 @@ impl MonitorInfo {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShortcutAction {
+pub enum AppAction {
     ResetSettings,
     Escape,
     NextMonitor,
@@ -248,32 +249,36 @@ pub enum ShortcutAction {
     ScaleUp,
     ScaleDown,
     ResetScale,
+    SetScaleTenths(u32),
     SlowerRate,
     FasterRate,
+    SetRate(usize),
     TogglePause,
     ToggleTopMost,
     ToggleBorderless,
     ToggleAspectLock,
     ToggleClickThrough,
     ToggleCropMode,
+    ResetCrop,
     RefreshMonitors,
     ToggleHelp,
+    ShowHelp,
     DecreaseOpacity,
     IncreaseOpacity,
+    SetOpacityPct(u32),
+    ToggleSave,
+    OpenReleases,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostCommand {
     SetTitle(String),
     SetInnerSize(Size),
-    SetWindowLevel {
-        top_most: bool,
-    },
+    SetWindowLevel { top_most: bool },
     SetBorderless(bool),
     SetOpacity(f32),
     SetClickThrough(bool),
     SetShowHelp(bool),
-    #[allow(dead_code)]
     OpenUrl(&'static str),
     ClearFrame,
     ReconfigureCapture,
@@ -381,20 +386,15 @@ impl CoreState {
             && m.width > 0
             && m.height > 0
         {
-            // On Windows, EnumDisplayMonitors returns physical pixels while our window sizing
-            // uses DIPs (logical pixels); on macOS, CGDisplay bounds/SCDisplay are already logical
-            // points, and on Linux GTK4 window sizes are logical pixels.
-            #[cfg(target_os = "windows")]
+            // Windows and macOS report physical pixels here while window sizing uses logical
+            // pixels; on Linux, X11/Wayland logical window sizing matches reported monitor dimensions.
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             {
                 let scale = m.scale_factor();
                 return (m.width as f32 / scale, m.height as f32 / scale);
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
             {
-                let scale = m.scale_factor();
-                if cfg!(target_os = "macos") {
-                    return (m.width as f32 / scale, m.height as f32 / scale);
-                }
                 return (m.width as f32, m.height as f32);
             }
         }
@@ -962,10 +962,10 @@ impl CoreState {
         self.show_toast("Settings reset to defaults", cmds);
     }
 
-    pub fn handle_action(&mut self, action: ShortcutAction, cmds: &mut Vec<HostCommand>) {
+    pub fn handle_action(&mut self, action: AppAction, cmds: &mut Vec<HostCommand>) {
         match action {
-            ShortcutAction::ResetSettings => self.reset_settings(cmds),
-            ShortcutAction::Escape => {
+            AppAction::ResetSettings => self.reset_settings(cmds),
+            AppAction::Escape => {
                 if self.show_help {
                     self.set_show_help(false, cmds);
                 } else if self.crop_mode || self.crop_drag_start.is_some() {
@@ -977,33 +977,42 @@ impl CoreState {
                     self.reset_crop(cmds);
                 }
             }
-            ShortcutAction::NextMonitor => self.cycle_monitor(1, cmds),
-            ShortcutAction::PrevMonitor => self.cycle_monitor(-1, cmds),
-            ShortcutAction::SelectMonitor(idx) => self.select_monitor_direct(idx, cmds),
-            ShortcutAction::ScaleUp => self.adjust_scale(-SCALE_STEP, cmds),
-            ShortcutAction::ScaleDown => self.adjust_scale(SCALE_STEP, cmds),
-            ShortcutAction::ResetScale => self.reset_scale(cmds),
-            ShortcutAction::SlowerRate => self.cycle_refresh_rate(1, cmds),
-            ShortcutAction::FasterRate => self.cycle_refresh_rate(-1, cmds),
-            ShortcutAction::TogglePause => self.toggle_pause(cmds),
-            ShortcutAction::ToggleTopMost => self.toggle_top_most(cmds),
-            ShortcutAction::ToggleBorderless => self.toggle_borderless(cmds),
-            ShortcutAction::ToggleAspectLock => self.toggle_aspect_lock(cmds),
-            ShortcutAction::ToggleClickThrough => {
+            AppAction::NextMonitor => self.cycle_monitor(1, cmds),
+            AppAction::PrevMonitor => self.cycle_monitor(-1, cmds),
+            AppAction::SelectMonitor(idx) => self.select_monitor_direct(idx, cmds),
+            AppAction::ScaleUp => self.adjust_scale(-SCALE_STEP, cmds),
+            AppAction::ScaleDown => self.adjust_scale(SCALE_STEP, cmds),
+            AppAction::ResetScale => self.reset_scale(cmds),
+            AppAction::SetScaleTenths(t) => self.set_scale(t as f32 / 10.0, cmds),
+            AppAction::SlowerRate => self.cycle_refresh_rate(1, cmds),
+            AppAction::FasterRate => self.cycle_refresh_rate(-1, cmds),
+            AppAction::SetRate(idx) => self.set_refresh_index(idx, cmds),
+            AppAction::TogglePause => self.toggle_pause(cmds),
+            AppAction::ToggleTopMost => self.toggle_top_most(cmds),
+            AppAction::ToggleBorderless => self.toggle_borderless(cmds),
+            AppAction::ToggleAspectLock => self.toggle_aspect_lock(cmds),
+            AppAction::ToggleClickThrough => {
                 self.set_click_through(!self.click_through, cmds);
             }
-            ShortcutAction::ToggleCropMode => self.toggle_crop_mode(cmds),
-            ShortcutAction::RefreshMonitors => {
+            AppAction::ToggleCropMode => self.toggle_crop_mode(cmds),
+            AppAction::ResetCrop => self.reset_crop(cmds),
+            AppAction::RefreshMonitors => {
                 cmds.push(HostCommand::RefreshMonitors);
                 self.show_toast("Refreshing monitors…", cmds);
             }
-            ShortcutAction::ToggleHelp => self.toggle_help(cmds),
-            ShortcutAction::DecreaseOpacity => {
+            AppAction::ToggleHelp => self.toggle_help(cmds),
+            AppAction::ShowHelp => self.set_show_help(true, cmds),
+            AppAction::DecreaseOpacity => {
                 self.set_opacity(self.config.opacity - OPACITY_STEP, cmds);
             }
-            ShortcutAction::IncreaseOpacity => {
+            AppAction::IncreaseOpacity => {
                 self.set_opacity(self.config.opacity + OPACITY_STEP, cmds);
             }
+            AppAction::SetOpacityPct(pct) => {
+                self.set_opacity(pct as f32 / 100.0, cmds);
+            }
+            AppAction::ToggleSave => self.set_save_settings(!self.can_save(), cmds),
+            AppAction::OpenReleases => cmds.push(HostCommand::OpenUrl(RELEASES_URL)),
         }
     }
 
@@ -1410,7 +1419,7 @@ mod tests {
     fn click_through_enables_topmost_and_disarms_on_refocus() {
         let mut core = CoreState::new(AppConfig::default(), true, false);
         let mut cmds = Vec::new();
-        core.handle_action(ShortcutAction::ToggleClickThrough, &mut cmds);
+        core.handle_action(AppAction::ToggleClickThrough, &mut cmds);
         assert!(core.click_through);
         assert!(core.config.top_most);
         assert!(cmds.contains(&HostCommand::SetClickThrough(true)));
@@ -1436,16 +1445,16 @@ mod tests {
             max_y: 0.8,
         });
         let mut cmds = Vec::new();
-        core.handle_action(ShortcutAction::Escape, &mut cmds);
+        core.handle_action(AppAction::Escape, &mut cmds);
         assert!(!core.show_help);
         assert!(core.crop_mode);
         assert!(core.is_cropped());
 
-        core.handle_action(ShortcutAction::Escape, &mut cmds);
+        core.handle_action(AppAction::Escape, &mut cmds);
         assert!(!core.crop_mode);
         assert!(core.is_cropped());
 
-        core.handle_action(ShortcutAction::Escape, &mut cmds);
+        core.handle_action(AppAction::Escape, &mut cmds);
         assert!(!core.is_cropped());
     }
 
@@ -1499,18 +1508,18 @@ mod tests {
 
         // Out-of-range direct select (e.g. pressing '5' with 2 monitors) does nothing.
         cmds.clear();
-        core.handle_action(ShortcutAction::SelectMonitor(4), &mut cmds);
+        core.handle_action(AppAction::SelectMonitor(4), &mut cmds);
         assert_eq!(core.active_monitor_idx, 0);
         assert!(cmds.is_empty());
 
         // In-range direct select switches directly.
-        core.handle_action(ShortcutAction::SelectMonitor(1), &mut cmds);
+        core.handle_action(AppAction::SelectMonitor(1), &mut cmds);
         assert_eq!(core.active_monitor_idx, 1);
         assert!(cmds.contains(&HostCommand::ClearFrame));
 
         // Space toggles pause and updates title.
         cmds.clear();
-        core.handle_action(ShortcutAction::TogglePause, &mut cmds);
+        core.handle_action(AppAction::TogglePause, &mut cmds);
         assert!(core.paused);
         assert!(core.window_title().contains("[Paused]"));
         assert!(cmds.contains(&HostCommand::ReconfigureCapture));
@@ -1518,7 +1527,7 @@ mod tests {
         // ResetScale restores DEFAULT_SCALE.
         core.config.scale = 5.0;
         cmds.clear();
-        core.handle_action(ShortcutAction::ResetScale, &mut cmds);
+        core.handle_action(AppAction::ResetScale, &mut cmds);
         assert!((core.config.scale - DEFAULT_SCALE).abs() < 1e-4);
     }
 }
