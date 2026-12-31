@@ -26,15 +26,18 @@ objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = [
     "std",
     "NSArray",
+    "NSDictionary",
     "NSError",
     "NSGeometry",
     "NSObject",
     "NSObjCRuntime",
     "NSString",
+    "NSValue",
     "block2",
 ] }
 objc2-app-kit = { version = "0.3", default-features = false, features = [
     "std",
+    "NSGraphics",
     "NSResponder",
     "NSScreen",
     "NSView",
@@ -53,6 +56,8 @@ objc2-core-foundation = { version = "0.3", default-features = false, features = 
 objc2-core-graphics = { version = "0.3", default-features = false, features = [
     "std",
     "CGDirectDisplay",
+    "CGDisplayConfiguration",
+    "CGError",
     "CGWindow",
 ] }
 objc2-core-media = { version = "0.3", default-features = false, features = [

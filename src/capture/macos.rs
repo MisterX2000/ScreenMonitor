@@ -8,9 +8,13 @@ use block2::RcBlock;
 use dispatch2::DispatchQueue;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2::{AnyThread, DefinedClass, define_class, msg_send};
+use objc2::{AnyThread, DefinedClass, define_class, msg_send, sel};
 use objc2_core_foundation::{CFDictionary, CFNumber, CFNumberType, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::CGMainDisplayID;
+use objc2_core_graphics::{
+    CGDirectDisplayID, CGDisplayChangeSummaryFlags, CGDisplayCopyDisplayMode, CGDisplayMode,
+    CGDisplayRegisterReconfigurationCallback, CGDisplayRemoveReconfigurationCallback,
+    CGMainDisplayID,
+};
 use objc2_core_media::{CMSampleBuffer, CMTime};
 use objc2_core_video::{
     CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
@@ -24,16 +28,18 @@ use objc2_screen_capture_kit::{
 };
 use parking_lot::{Condvar, Mutex};
 
-use crate::capture::{CaptureEvent, CaptureTarget, CapturedFrame, pack_bgra_region};
+use crate::capture::{CaptureEvent, CaptureTarget, CapturedFrame, FramePool, pack_bgra_region};
 use crate::crop::CropRect;
 use crate::state::{MonitorInfo, fit_capture_size, resolve_monitor_index, update_fps_ema};
 
 struct OutputIvars {
     on_event: Arc<dyn Fn(CaptureEvent) + Send + Sync>,
+    pool: FramePool,
     fps_bits: Arc<AtomicU32>,
     last_time: Mutex<Option<Instant>>,
     fps_ema: Mutex<f32>,
     paused: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
     source_size: Mutex<[u32; 2]>,
     captured_crop: Mutex<CropRect>,
 }
@@ -58,7 +64,7 @@ define_class!(
                 return;
             }
             let ivars = self.ivars();
-            if ivars.paused.load(Ordering::Relaxed) {
+            if ivars.paused.load(Ordering::Relaxed) || !ivars.active.load(Ordering::Relaxed) {
                 return;
             }
             if !unsafe { is_sample_frame_complete(sample_buffer) } {
@@ -76,7 +82,7 @@ define_class!(
             let w = CVPixelBufferGetWidth(&img_buf);
             let h = CVPixelBufferGetHeight(&img_buf);
             let bpr = CVPixelBufferGetBytesPerRow(&img_buf);
-            let mut pixels = Vec::new();
+            let mut pixels = ivars.pool.take(w.saturating_mul(h));
             if !base.is_null() && w > 0 && h > 0 && bpr >= w * 4 {
                 // SAFETY: Valid locked read-only BGRA buffer of `h * bpr` bytes.
                 let slice = unsafe { std::slice::from_raw_parts(base.cast::<u8>(), h * bpr) };
@@ -96,6 +102,7 @@ define_class!(
             // SAFETY: Pairs with our successful read-only lock above.
             unsafe { CVPixelBufferUnlockBaseAddress(&img_buf, lock_flags) };
             if pixels.is_empty() {
+                ivars.pool.recycle(pixels);
                 return;
             }
 
@@ -134,17 +141,21 @@ define_class!(
 impl StreamOutput {
     fn new(
         on_event: Arc<dyn Fn(CaptureEvent) + Send + Sync>,
+        pool: FramePool,
         fps_bits: Arc<AtomicU32>,
         paused: Arc<AtomicBool>,
+        active: Arc<AtomicBool>,
         source_size: [u32; 2],
         captured_crop: CropRect,
     ) -> Retained<Self> {
         let this = Self::alloc().set_ivars(OutputIvars {
             on_event,
+            pool,
             fps_bits,
             last_time: Mutex::new(None),
             fps_ema: Mutex::new(0.0),
             paused,
+            active,
             source_size: Mutex::new(source_size),
             captured_crop: Mutex::new(captured_crop),
         });
@@ -198,34 +209,96 @@ fn format_capture_error(raw: &str) -> String {
     raw.to_string()
 }
 
+fn display_pixel_metrics(id: CGDirectDisplayID, w_pt: u32, h_pt: u32) -> (u32, u32, u32) {
+    let w_pt = w_pt.max(1);
+    let h_pt = h_pt.max(1);
+    if let Some(mode) = CGDisplayCopyDisplayMode(id) {
+        let mw = CGDisplayMode::width(Some(&mode)) as u32;
+        let mh = CGDisplayMode::height(Some(&mode)) as u32;
+        let mpw = CGDisplayMode::pixel_width(Some(&mode)) as u32;
+        let mph = CGDisplayMode::pixel_height(Some(&mode)) as u32;
+        if mw > 0 && mh > 0 && mpw > 0 && mph > 0 {
+            let scale_x = mpw as f32 / mw as f32;
+            let scale_y = mph as f32 / mh as f32;
+            let scale = ((scale_x + scale_y) * 0.5).clamp(1.0, 4.0);
+            let phys_w = (w_pt as f32 * scale).round().max(1.0) as u32;
+            let phys_h = (h_pt as f32 * scale).round().max(1.0) as u32;
+            let scale_milli = (scale * 1000.0).round() as u32;
+            return (phys_w, phys_h, scale_milli);
+        }
+    }
+    (w_pt, h_pt, 1000)
+}
+
+struct ReconfigState {
+    control: Arc<(Mutex<CaptureTarget>, Condvar)>,
+    reconfig_pending: Arc<AtomicBool>,
+}
+
+unsafe extern "C-unwind" fn display_reconfig_cb(
+    _display: CGDirectDisplayID,
+    flags: CGDisplayChangeSummaryFlags,
+    user_info: *mut c_void,
+) {
+    if user_info.is_null() || flags.contains(CGDisplayChangeSummaryFlags::BeginConfigurationFlag) {
+        return;
+    }
+    // SAFETY: `user_info` stays allocated until `CGDisplayRemoveReconfigurationCallback` returns.
+    let state = unsafe { &*(user_info as *const ReconfigState) };
+    state.reconfig_pending.store(true, Ordering::Relaxed);
+    let (lock, cvar) = &*state.control;
+    let mut t = lock.lock();
+    t.refresh_monitors = true;
+    cvar.notify_all();
+}
+
 pub struct MacCaptureWorker {
     control: Arc<(Mutex<CaptureTarget>, Condvar)>,
     shutdown: Arc<AtomicBool>,
     fps_bits: Arc<AtomicU32>,
+    reconfig_ctx: *mut ReconfigState,
     handle: Option<JoinHandle<()>>,
 }
 
 impl MacCaptureWorker {
     pub fn spawn(
         initial: CaptureTarget,
+        pool: FramePool,
         on_event: Arc<dyn Fn(CaptureEvent) + Send + Sync>,
     ) -> Self {
         let control = Arc::new((Mutex::new(initial), Condvar::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let fps_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
+        let reconfig_pending = Arc::new(AtomicBool::new(false));
+
+        // Register on the caller's (AppKit main) thread so CoreGraphics delivers display
+        // reconfiguration events via the active main CFRunLoop, and remove in `Drop` on
+        // the same thread to eliminate drop-time races.
+        let reconfig_ctx = Box::into_raw(Box::new(ReconfigState {
+            control: Arc::clone(&control),
+            reconfig_pending: Arc::clone(&reconfig_pending),
+        }));
+        // SAFETY: `reconfig_ctx` stays valid until `CGDisplayRemoveReconfigurationCallback` in `Drop`.
+        unsafe {
+            CGDisplayRegisterReconfigurationCallback(
+                Some(display_reconfig_cb),
+                reconfig_ctx.cast(),
+            );
+        }
 
         let c_ctrl = Arc::clone(&control);
         let c_shut = Arc::clone(&shutdown);
         let c_fps = Arc::clone(&fps_bits);
         let handle = thread::Builder::new()
             .name("mac-capture".to_string())
-            .spawn(move || mac_loop(c_ctrl, c_shut, c_fps, on_event))
+            .spawn(move || mac_loop(c_ctrl, c_shut, c_fps, reconfig_pending, pool, on_event))
             .expect("failed to spawn macOS capture thread");
 
         Self {
             control,
             shutdown,
             fps_bits,
+            reconfig_ctx,
             handle: Some(handle),
         }
     }
@@ -244,6 +317,17 @@ impl MacCaptureWorker {
 
 impl Drop for MacCaptureWorker {
     fn drop(&mut self) {
+        if !self.reconfig_ctx.is_null() {
+            // SAFETY: Unregister on the AppKit main thread before freeing `reconfig_ctx`.
+            unsafe {
+                CGDisplayRemoveReconfigurationCallback(
+                    Some(display_reconfig_cb),
+                    self.reconfig_ctx.cast(),
+                );
+                drop(Box::from_raw(self.reconfig_ctx));
+            }
+            self.reconfig_ctx = std::ptr::null_mut();
+        }
         self.shutdown.store(true, Ordering::Relaxed);
         self.control.1.notify_all();
         if let Some(h) = self.handle.take() {
@@ -286,14 +370,15 @@ fn fetch_shareable_content() -> Result<ShareableSnapshot, String> {
                     let frame = unsafe { disp.frame() };
                     let w_pt = unsafe { disp.width() } as u32;
                     let h_pt = unsafe { disp.height() } as u32;
+                    let (phys_w, phys_h, scale_milli) = display_pixel_metrics(id, w_pt, h_pt);
                     monitors.push(MonitorInfo {
                         id,
                         name: format!("Display {}", idx + 1),
-                        width: w_pt.max(1),
-                        height: h_pt.max(1),
+                        width: phys_w,
+                        height: phys_h,
                         x: frame.origin.x.round() as i32,
                         y: frame.origin.y.round() as i32,
-                        scale_factor_milli: 1000,
+                        scale_factor_milli: scale_milli,
                         is_primary: id == main_id,
                     });
                     displays.push(disp);
@@ -338,12 +423,15 @@ fn stop_stream(stream: Option<Retained<SCStream>>) {
     }
 }
 
-type StreamKey = (u32, [u32; 4], [u32; 2], u64, bool);
+// (mon.id, mon.width, mon.height, mon.scale_factor_milli, crop_bits, preview_phys_size, interval_us, allow_capture)
+type StreamKey = (u32, u32, u32, u32, [u32; 4], [u32; 2], u64, bool);
 
 fn mac_loop(
     control: Arc<(Mutex<CaptureTarget>, Condvar)>,
     shutdown: Arc<AtomicBool>,
     fps_bits: Arc<AtomicU32>,
+    reconfig_pending: Arc<AtomicBool>,
+    pool: FramePool,
     on_event: Arc<dyn Fn(CaptureEvent) + Send + Sync>,
 ) {
     let queue = DispatchQueue::new(
@@ -356,6 +444,7 @@ fn mac_loop(
     let mut windows: Vec<Retained<SCWindow>> = Vec::new();
     let mut active_stream: Option<Retained<SCStream>> = None;
     let mut active_output: Option<Retained<StreamOutput>> = None;
+    let mut active_stream_flag: Option<Arc<AtomicBool>> = None;
     let mut active_key: Option<StreamKey> = None;
 
     while !shutdown.load(Ordering::Relaxed) {
@@ -364,6 +453,9 @@ fn mac_loop(
             let mut t = lock.lock();
             while t.paused && !shutdown.load(Ordering::Relaxed) {
                 paused_flag.store(true, Ordering::Relaxed);
+                if let Some(flag) = active_stream_flag.take() {
+                    flag.store(false, Ordering::Relaxed);
+                }
                 stop_stream(active_stream.take());
                 active_output = None;
                 active_key = None;
@@ -379,6 +471,30 @@ fn mac_loop(
         }
 
         if target.refresh_monitors || monitors.is_empty() {
+            // Coalesce rapid CoreGraphics reconfiguration notifications with a real
+            // deadline loop (immune to spurious/secondary cvar wakeups) so WindowServer
+            // and ScreenCaptureKit finish updating rotated display geometry.
+            if reconfig_pending.swap(false, Ordering::Relaxed) && !monitors.is_empty() {
+                let start = Instant::now();
+                let hard_cap = start + Duration::from_millis(400);
+                let mut deadline = start + Duration::from_millis(150);
+                let (lock, cvar) = &*control;
+                let mut t = lock.lock();
+                while !shutdown.load(Ordering::Relaxed) {
+                    if reconfig_pending.swap(false, Ordering::Relaxed) {
+                        deadline = (Instant::now() + Duration::from_millis(120)).min(hard_cap);
+                    }
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let _ = cvar.wait_for(&mut t, rem);
+                }
+                if shutdown.load(Ordering::Relaxed) {
+                    break;
+                }
+                t.refresh_monitors = false;
+            }
             match fetch_shareable_content() {
                 Ok(snap) => {
                     monitors = snap.monitors;
@@ -423,35 +539,49 @@ fn mac_loop(
             target.crop.max_y.to_bits(),
         ];
         let interval_us = target.interval.as_micros() as u64;
-        let key = (
+        let key: StreamKey = (
             mon.id,
+            mon.width,
+            mon.height,
+            mon.scale_factor_milli,
             crop_bits,
             target.preview_phys_size,
             interval_us,
             target.allow_capture,
         );
-        let need_recreate =
-            active_stream.is_none() || active_key.is_none_or(|p| p.0 != key.0 || p.4 != key.4);
+        let need_recreate = active_stream.is_none()
+            || active_key.is_none_or(|p| {
+                p.0 != key.0 || p.1 != key.1 || p.2 != key.2 || p.3 != key.3 || p.7 != key.7
+            });
         let need_reconfig = need_recreate
             || active_key.is_none_or(|p| {
-                p.1 != key.1
-                    || p.3 != key.3
-                    || p.2[0].abs_diff(key.2[0]) >= 8
-                    || p.2[1].abs_diff(key.2[1]) >= 8
+                p.4 != key.4
+                    || p.6 != key.6
+                    || p.5[0].abs_diff(key.5[0]) >= 8
+                    || p.5[1].abs_diff(key.5[1]) >= 8
             });
 
         if need_reconfig {
             let disp_w_pt = (unsafe { disp.width() } as f64).max(1.0);
             let disp_h_pt = (unsafe { disp.height() } as f64).max(1.0);
-            let src_x = target.crop.min_x.clamp(0.0, 1.0) as f64 * disp_w_pt;
-            let src_y = target.crop.min_y.clamp(0.0, 1.0) as f64 * disp_h_pt;
-            let src_w =
-                (target.crop.width().max(0.02) as f64 * disp_w_pt).clamp(1.0, disp_w_pt - src_x);
-            let src_h =
-                (target.crop.height().max(0.02) as f64 * disp_h_pt).clamp(1.0, disp_h_pt - src_y);
+            let scale = mon.scale_factor() as f64;
+            let is_full_crop = target.crop.is_full();
+            let (src_x, src_y, src_w, src_h) = if is_full_crop {
+                (0.0, 0.0, disp_w_pt, disp_h_pt)
+            } else {
+                let sx = (target.crop.min_x.clamp(0.0, 1.0) as f64 * disp_w_pt)
+                    .clamp(0.0, (disp_w_pt - 1.0).max(0.0));
+                let sy = (target.crop.min_y.clamp(0.0, 1.0) as f64 * disp_h_pt)
+                    .clamp(0.0, (disp_h_pt - 1.0).max(0.0));
+                let sw = (target.crop.width().max(0.02) as f64 * disp_w_pt)
+                    .clamp(1.0, (disp_w_pt - sx).max(1.0));
+                let sh = (target.crop.height().max(0.02) as f64 * disp_h_pt)
+                    .clamp(1.0, (disp_h_pt - sy).max(1.0));
+                (sx, sy, sw, sh)
+            };
             let (dst_w, dst_h) = fit_capture_size(
-                (src_w * 2.0).round().max(1.0) as u32,
-                (src_h * 2.0).round().max(1.0) as u32,
+                (src_w * scale).round().max(1.0) as u32,
+                (src_h * scale).round().max(1.0) as u32,
                 target.preview_phys_size[0].max(1),
                 target.preview_phys_size[1].max(1),
             );
@@ -460,13 +590,21 @@ fn mac_loop(
 
             let sc_cfg = unsafe { SCStreamConfiguration::new() };
             unsafe {
-                sc_cfg.setSourceRect(CGRect::new(
-                    CGPoint::new(src_x, src_y),
-                    CGSize::new(src_w, src_h),
-                ));
+                if !is_full_crop {
+                    sc_cfg.setSourceRect(CGRect::new(
+                        CGPoint::new(src_x, src_y),
+                        CGSize::new(src_w, src_h),
+                    ));
+                }
                 sc_cfg.setWidth(dst_w);
                 sc_cfg.setHeight(dst_h);
                 sc_cfg.setScalesToFit(true);
+                // `setPreservesAspectRatio:` was introduced in macOS 14.0.
+                let has_preserve: bool =
+                    msg_send![&*sc_cfg, respondsToSelector: sel!(setPreservesAspectRatio:)];
+                if has_preserve {
+                    sc_cfg.setPreservesAspectRatio(true);
+                }
                 sc_cfg.setShowsCursor(true);
                 sc_cfg.setPixelFormat(kCVPixelFormatType_32BGRA);
                 sc_cfg.setQueueDepth(2);
@@ -486,6 +624,9 @@ fn mac_loop(
                 unsafe { s.updateConfiguration_completionHandler(&sc_cfg, Some(&noop)) };
                 active_key = Some(key);
             } else {
+                if let Some(flag) = active_stream_flag.take() {
+                    flag.store(false, Ordering::Relaxed);
+                }
                 stop_stream(active_stream.take());
                 let mut excluded: Vec<Retained<SCWindow>> = Vec::new();
                 if !target.allow_capture && target.own_window_number > 0 {
@@ -504,10 +645,13 @@ fn mac_loop(
                         &ex_arr,
                     )
                 };
+                let stream_active = Arc::new(AtomicBool::new(true));
                 let output = StreamOutput::new(
                     Arc::clone(&on_event),
+                    pool.clone(),
                     Arc::clone(&fps_bits),
                     Arc::clone(&paused_flag),
+                    Arc::clone(&stream_active),
                     [mon.width, mon.height],
                     target.crop,
                 );
@@ -540,6 +684,7 @@ fn mac_loop(
                     unsafe { stream.startCaptureWithCompletionHandler(Some(&start_cb)) };
                     active_stream = Some(stream);
                     active_output = Some(output);
+                    active_stream_flag = Some(stream_active);
                     active_key = Some(key);
                 }
             }
@@ -553,5 +698,8 @@ fn mac_loop(
         }
     }
 
+    if let Some(flag) = active_stream_flag.take() {
+        flag.store(false, Ordering::Relaxed);
+    }
     stop_stream(active_stream.take());
 }

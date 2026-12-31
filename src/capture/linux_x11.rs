@@ -7,13 +7,13 @@ use parking_lot::{Condvar, Mutex};
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::Event;
 use x11rb::protocol::damage::{self, ConnectionExt as DamageExt, ReportLevel};
-use x11rb::protocol::randr::{ConnectionExt as RandrExt, Output};
+use x11rb::protocol::randr::{ConnectionExt as RandrExt, NotifyMask, Output};
 use x11rb::protocol::shm::{self, ConnectionExt as ShmExt, Seg};
 use x11rb::protocol::xproto::{ConnectionExt as XprotoExt, ImageFormat, Window};
 use x11rb::rust_connection::RustConnection;
 use xxhash_rust::xxh3::Xxh3;
 
-use crate::capture::{CaptureEvent, CaptureTarget, CapturedFrame, pack_bgra_region};
+use crate::capture::{CaptureEvent, CaptureTarget, CapturedFrame, FramePool, pack_bgra_region};
 use crate::state::{MonitorInfo, fit_capture_size, resolve_monitor_index, update_fps_ema};
 
 struct ShmBuffer {
@@ -88,6 +88,7 @@ pub struct X11CaptureWorker {
 impl X11CaptureWorker {
     pub fn spawn(
         initial: CaptureTarget,
+        pool: FramePool,
         on_event: Arc<dyn Fn(CaptureEvent) + Send + Sync>,
     ) -> Self {
         let control = Arc::new((Mutex::new(initial), Condvar::new()));
@@ -98,7 +99,7 @@ impl X11CaptureWorker {
         let c_fps = Arc::clone(&fps_bits);
         let handle = thread::Builder::new()
             .name("x11-capture".to_string())
-            .spawn(move || x11_loop(c_ctrl, c_shut, c_fps, on_event))
+            .spawn(move || x11_loop(c_ctrl, c_shut, c_fps, pool, on_event))
             .expect("failed to spawn X11 capture thread");
         Self {
             control,
@@ -177,8 +178,11 @@ fn read_x11_monitors(conn: &RustConnection, root: Window) -> Result<Vec<MonitorI
             x: crtc.x as i32,
             y: crtc.y as i32,
             scale_factor_milli: 1000,
-            is_primary: output == primary || monitors.is_empty(),
+            is_primary: output == primary,
         });
+    }
+    if !monitors.is_empty() && !monitors.iter().any(|m| m.is_primary) {
+        monitors[0].is_primary = true;
     }
     Ok(monitors)
 }
@@ -195,6 +199,7 @@ fn x11_loop(
     control: Arc<(Mutex<CaptureTarget>, Condvar)>,
     shutdown: Arc<AtomicBool>,
     fps_bits: Arc<AtomicU32>,
+    pool: FramePool,
     on_event: Arc<dyn Fn(CaptureEvent) + Send + Sync>,
 ) {
     let (conn, screen_num) = match x11rb::connect(None) {
@@ -207,6 +212,11 @@ fn x11_loop(
         }
     };
     let root = conn.setup().roots[screen_num].root;
+    let _ = conn.randr_select_input(
+        root,
+        NotifyMask::SCREEN_CHANGE | NotifyMask::CRTC_CHANGE | NotifyMask::OUTPUT_CHANGE,
+    );
+    let _ = conn.flush();
     let has_shm = conn
         .extension_information(shm::X11_EXTENSION_NAME)
         .ok()
@@ -237,6 +247,7 @@ fn x11_loop(
     let mut last_frame_at: Option<Instant> = None;
     let mut fps_ema = 0.0_f32;
     let mut damaged = true;
+    let mut randr_changed = false;
 
     while !shutdown.load(Ordering::Relaxed) {
         let target = {
@@ -252,13 +263,26 @@ fn x11_loop(
         if shutdown.load(Ordering::Relaxed) {
             break;
         }
-        if target.refresh_monitors || monitors.is_empty() {
+        while let Ok(Some(ev)) = conn.poll_for_event() {
+            match ev {
+                Event::DamageNotify(_) => damaged = true,
+                Event::RandrScreenChangeNotify(_) | Event::RandrNotify(_) => {
+                    randr_changed = true;
+                    damaged = true;
+                    last_hash = None;
+                }
+                _ => {}
+            }
+        }
+        if target.refresh_monitors || randr_changed || monitors.is_empty() {
+            randr_changed = false;
             match read_x11_monitors(&conn, root) {
                 Ok(m) if !m.is_empty() => {
                     monitors = m;
                     on_event(CaptureEvent::Monitors(monitors.clone()));
                     on_event(CaptureEvent::Error(None));
                     damaged = true;
+                    last_hash = None;
                 }
                 Ok(_) => {
                     on_event(CaptureEvent::Error(Some(
@@ -272,11 +296,6 @@ fn x11_loop(
                     wait_cond(&control, &shutdown, Duration::from_millis(750));
                     continue;
                 }
-            }
-        }
-        while let Ok(Some(ev)) = conn.poll_for_event() {
-            if matches!(ev, Event::DamageNotify(_)) {
-                damaged = true;
             }
         }
         if let Some(dmg_id) = dmg {
@@ -377,7 +396,7 @@ fn x11_loop(
                     target.preview_phys_size[0],
                     target.preview_phys_size[1],
                 );
-                let mut pixels = Vec::new();
+                let mut pixels = pool.take((dw as usize).saturating_mul(dh as usize));
                 pack_bgra_region(
                     &bytes,
                     cw as usize * 4,

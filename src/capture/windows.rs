@@ -7,17 +7,25 @@ use parking_lot::{Condvar, Mutex};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
+use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
+use windows::Graphics::SizeInt32;
 use windows::Win32::Foundation::{LPARAM, RECT, TRUE};
-use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN, D3D_DRIVER_TYPE_WARP,
+};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
     D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device,
     ID3D11DeviceContext, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB, DXGI_MODE_ROTATION,
+    DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
+    DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_SAMPLE_DESC,
+};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, IDXGIDevice,
+    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, IDXGIAdapter, IDXGIDevice,
     IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -33,7 +41,10 @@ use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::core::{BOOL, Interface};
 use xxhash_rust::xxh3::Xxh3;
 
-use crate::capture::{CaptureEvent, CaptureTarget, CapturedFrame, pack_bgra_region};
+use crate::capture::{
+    CaptureEvent, CaptureTarget, CapturedFrame, DisplayRotation, FramePool, map_crop_to_unrotated,
+    pack_bgra_region, pack_bgra_region_rotated,
+};
 use crate::crop::CropRect;
 use crate::state::{MonitorInfo, fit_capture_size, resolve_monitor_index, update_fps_ema};
 
@@ -104,6 +115,30 @@ fn enumerate_monitors() -> Vec<WinMonitorEntry> {
     ctx.entries
 }
 
+fn monitor_geometry_changed(mon: &WinMonitorEntry) -> bool {
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    if !unsafe { GetMonitorInfoW(mon.handle, &mut mi.monitorInfo) }.as_bool() {
+        return true;
+    }
+    let rc = mi.monitorInfo.rcMonitor;
+    let width = (rc.right - rc.left).max(1) as u32;
+    let height = (rc.bottom - rc.top).max(1) as u32;
+    width != mon.info.width
+        || height != mon.info.height
+        || rc.left != mon.info.x
+        || rc.top != mon.info.y
+}
+
+fn map_dxgi_rotation(rot: DXGI_MODE_ROTATION) -> DisplayRotation {
+    match rot {
+        DXGI_MODE_ROTATION_ROTATE90 => DisplayRotation::Rotate90,
+        DXGI_MODE_ROTATION_ROTATE180 => DisplayRotation::Rotate180,
+        DXGI_MODE_ROTATION_ROTATE270 => DisplayRotation::Rotate270,
+        _ => DisplayRotation::Identity,
+    }
+}
+
 pub struct WinCaptureWorker {
     control: Arc<(Mutex<CaptureTarget>, Condvar)>,
     shutdown: Arc<AtomicBool>,
@@ -114,6 +149,7 @@ pub struct WinCaptureWorker {
 impl WinCaptureWorker {
     pub fn spawn(
         initial: CaptureTarget,
+        pool: FramePool,
         on_event: Arc<dyn Fn(CaptureEvent) + Send + Sync>,
     ) -> Self {
         let control = Arc::new((Mutex::new(initial), Condvar::new()));
@@ -126,7 +162,7 @@ impl WinCaptureWorker {
             .name("win-capture".to_string())
             .spawn(move || {
                 let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-                win_loop(c_ctrl, c_shut, c_fps, on_event);
+                win_loop(c_ctrl, c_shut, c_fps, pool, on_event);
                 if hr.is_ok() {
                     unsafe { CoUninitialize() };
                 }
@@ -162,10 +198,33 @@ impl Drop for WinCaptureWorker {
     }
 }
 
-fn create_d3d11_device() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
+fn create_d3d11_device_for_adapter(
+    adapter: Option<&IDXGIAdapter>,
+) -> Option<(ID3D11Device, ID3D11DeviceContext)> {
     let mut device: Option<ID3D11Device> = None;
     let mut context: Option<ID3D11DeviceContext> = None;
     let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
+    if let Some(adp) = adapter {
+        // Direct3D 11 requires `D3D_DRIVER_TYPE_UNKNOWN` when a non-null adapter is supplied.
+        let ok = unsafe {
+            D3D11CreateDevice(
+                adp,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                Default::default(),
+                flags,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+        };
+        if ok.is_ok() {
+            return Some((device?, context?));
+        }
+        return None;
+    }
+
     let ok = unsafe {
         D3D11CreateDevice(
             None,
@@ -198,9 +257,16 @@ fn create_d3d11_device() -> Option<(ID3D11Device, ID3D11DeviceContext)> {
     Some((device?, context?))
 }
 
+enum ReadError {
+    UnsupportedFormat,
+    DimensionsChanged,
+    Failed,
+}
+
 struct StagingReadback {
     tex: Option<ID3D11Texture2D>,
     size: (u32, u32),
+    format: DXGI_FORMAT,
 }
 
 impl StagingReadback {
@@ -208,6 +274,7 @@ impl StagingReadback {
         Self {
             tex: None,
             size: (0, 0),
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
         }
     }
 
@@ -217,19 +284,63 @@ impl StagingReadback {
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         src: &ID3D11Texture2D,
-        src_full_w: u32,
-        src_full_h: u32,
+        expected_desk_w: u32,
+        expected_desk_h: u32,
+        rotation: DisplayRotation,
         crop: CropRect,
         preview_size: [u32; 2],
-    ) -> Option<(u32, u32, Vec<u32>)> {
-        let (rx, ry, cw, ch) = crop.to_pixel_rect(src_full_w, src_full_h);
-        if self.tex.is_none() || self.size != (cw, ch) {
+        pool: &FramePool,
+    ) -> Result<(u32, u32, Vec<u32>), ReadError> {
+        let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
+        unsafe { src.GetDesc(&mut tex_desc) };
+        if tex_desc.Width == 0 || tex_desc.Height == 0 {
+            return Err(ReadError::Failed);
+        }
+        if tex_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM
+            && tex_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB
+        {
+            return Err(ReadError::UnsupportedFormat);
+        }
+
+        let (effective_rot, desk_w, desk_h) = match rotation {
+            DisplayRotation::Identity | DisplayRotation::Rotate180 => {
+                (rotation, tex_desc.Width, tex_desc.Height)
+            }
+            DisplayRotation::Rotate90 | DisplayRotation::Rotate270 => {
+                if tex_desc.Height == expected_desk_w && tex_desc.Width == expected_desk_h {
+                    // Standard DXGI unrotated scanout texture: apply inverse rotation.
+                    (rotation, tex_desc.Height, tex_desc.Width)
+                } else if tex_desc.Width == expected_desk_w
+                    && tex_desc.Height == expected_desk_h
+                    && expected_desk_w != expected_desk_h
+                {
+                    // Some virtual display drivers pre-rotate the acquired texture to desktop
+                    // orientation even when `DXGI_OUTDUPL_DESC.Rotation` is non-identity.
+                    (DisplayRotation::Identity, tex_desc.Width, tex_desc.Height)
+                } else {
+                    return Err(ReadError::DimensionsChanged);
+                }
+            }
+        };
+        if desk_w != expected_desk_w || desk_h != expected_desk_h {
+            return Err(ReadError::DimensionsChanged);
+        }
+
+        let (rx, ry, cw, ch) = crop.to_pixel_rect(desk_w, desk_h);
+        let (tx, ty, tw, th) =
+            map_crop_to_unrotated((rx, ry, cw, ch), desk_w, desk_h, effective_rot);
+        let tx = tx.min(tex_desc.Width - 1);
+        let ty = ty.min(tex_desc.Height - 1);
+        let tw = tw.max(1).min(tex_desc.Width - tx);
+        let th = th.max(1).min(tex_desc.Height - ty);
+
+        if self.tex.is_none() || self.size != (tw, th) || self.format != tex_desc.Format {
             let desc = D3D11_TEXTURE2D_DESC {
-                Width: cw,
-                Height: ch,
+                Width: tw,
+                Height: th,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Format: tex_desc.Format,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
@@ -240,17 +351,19 @@ impl StagingReadback {
                 MiscFlags: 0,
             };
             let mut t = None;
-            unsafe { device.CreateTexture2D(&desc, None, Some(&mut t)) }.ok()?;
+            unsafe { device.CreateTexture2D(&desc, None, Some(&mut t)) }
+                .map_err(|_| ReadError::Failed)?;
             self.tex = t;
-            self.size = (cw, ch);
+            self.size = (tw, th);
+            self.format = tex_desc.Format;
         }
-        let dst = self.tex.as_ref()?;
+        let dst = self.tex.as_ref().ok_or(ReadError::Failed)?;
         let src_box = D3D11_BOX {
-            left: rx as u32,
-            top: ry as u32,
+            left: tx,
+            top: ty,
             front: 0,
-            right: (rx as u32 + cw).min(src_full_w),
-            bottom: (ry as u32 + ch).min(src_full_h),
+            right: (tx + tw).min(tex_desc.Width),
+            bottom: (ty + th).min(tex_desc.Height),
             back: 1,
         };
         // Copy only the cropped monitor region to staging memory.
@@ -258,44 +371,54 @@ impl StagingReadback {
             context.CopySubresourceRegion(dst, 0, 0, 0, 0, src, 0, Some(&src_box));
         }
         let mut mapped = Default::default();
-        unsafe { context.Map(dst, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }.ok()?;
+        unsafe { context.Map(dst, 0, D3D11_MAP_READ, 0, Some(&mut mapped)) }
+            .map_err(|_| ReadError::Failed)?;
         let (dw, dh) = fit_capture_size(cw, ch, preview_size[0], preview_size[1]);
         let pitch = mapped.RowPitch as usize;
-        let len = pitch * ch as usize;
-        let mut pixels = Vec::new();
+        let len = pitch.saturating_mul(th as usize);
+        let mut pixels = pool.take((dw as usize).saturating_mul(dh as usize));
         if !mapped.pData.is_null() {
-            // SAFETY: Valid mapped staging buffer of `pitch * ch` bytes.
+            // SAFETY: Valid mapped staging buffer of `pitch * th` bytes.
             let slice = unsafe { std::slice::from_raw_parts(mapped.pData.cast::<u8>(), len) };
-            pack_bgra_region(
+            pack_bgra_region_rotated(
                 slice,
                 pitch,
-                0,
-                0,
-                cw as usize,
-                ch as usize,
+                tw as usize,
+                th as usize,
                 dw,
                 dh,
-                false,
+                effective_rot,
                 &mut pixels,
             );
         }
         unsafe { context.Unmap(dst, 0) };
         if pixels.is_empty() {
-            None
+            pool.recycle(pixels);
+            Err(ReadError::Failed)
         } else {
-            Some((dw, dh, pixels))
+            Ok((dw, dh, pixels))
         }
     }
 }
 
+enum DxgiError {
+    AccessLost,
+    DimensionsChanged,
+    Unsupported,
+}
+
 struct DxgiDuplicator {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    staging: StagingReadback,
     duplication: IDXGIOutputDuplication,
+    rotation: DisplayRotation,
     monitor: HMONITOR,
     has_first_frame: bool,
 }
 
 impl DxgiDuplicator {
-    fn try_create(device: &ID3D11Device, target: HMONITOR) -> Result<Self, &'static str> {
+    fn try_create(target: HMONITOR) -> Result<Self, &'static str> {
         let factory: IDXGIFactory1 =
             unsafe { CreateDXGIFactory1() }.map_err(|_| "CreateDXGIFactory1 failed")?;
         let mut ai = 0;
@@ -308,12 +431,26 @@ impl DxgiDuplicator {
                     continue;
                 };
                 if desc.Monitor == target {
+                    let base_adapter: IDXGIAdapter =
+                        adapter.cast().map_err(|_| "IDXGIAdapter cast failed")?;
+                    let (device, context) = create_d3d11_device_for_adapter(Some(&base_adapter))
+                        .ok_or("D3D11CreateDevice for adapter failed")?;
                     let out1: IDXGIOutput1 =
                         output.cast().map_err(|_| "IDXGIOutput1 cast failed")?;
-                    let dup = unsafe { out1.DuplicateOutput(device) }
+                    let dup = unsafe { out1.DuplicateOutput(&device) }
                         .map_err(|_| "DuplicateOutput unsupported")?;
+                    let dupl_desc = unsafe { dup.GetDesc() };
+                    let raw_rot = if dupl_desc.Rotation != DXGI_MODE_ROTATION_UNSPECIFIED {
+                        dupl_desc.Rotation
+                    } else {
+                        desc.Rotation
+                    };
                     return Ok(Self {
+                        device,
+                        context,
+                        staging: StagingReadback::new(),
                         duplication: dup,
+                        rotation: map_dxgi_rotation(raw_rot),
                         monitor: target,
                         has_first_frame: false,
                     });
@@ -326,14 +463,12 @@ impl DxgiDuplicator {
     #[allow(clippy::too_many_arguments)]
     fn acquire_and_read(
         &mut self,
-        device: &ID3D11Device,
-        context: &ID3D11DeviceContext,
-        staging: &mut StagingReadback,
         mon_w: u32,
         mon_h: u32,
         crop: CropRect,
         preview_size: [u32; 2],
-    ) -> Result<Option<(u32, u32, Vec<u32>)>, bool> {
+        pool: &FramePool,
+    ) -> Result<Option<(u32, u32, Vec<u32>)>, DxgiError> {
         let mut info = Default::default();
         let mut res = None;
         // Non-blocking poll so the capture thread sleeps in kernel Condvar rather
@@ -345,9 +480,9 @@ impl DxgiDuplicator {
                 return Ok(None);
             }
             if code == DXGI_ERROR_ACCESS_LOST {
-                return Err(true);
+                return Err(DxgiError::AccessLost);
             }
-            return Err(false);
+            return Err(DxgiError::Unsupported);
         }
         // Skip metadata/cursor-only notifications once we have an initial frame.
         if self.has_first_frame && info.LastPresentTime == 0 && info.AccumulatedFrames == 0 {
@@ -356,23 +491,46 @@ impl DxgiDuplicator {
             }
             return Ok(None);
         }
-        let out = res.and_then(|r| {
-            let tex: ID3D11Texture2D = r.cast().ok()?;
-            staging.read_cropped(device, context, &tex, mon_w, mon_h, crop, preview_size)
-        });
-        if out.is_some() {
-            self.has_first_frame = true;
-        }
+        let read_res = match res.and_then(|r| r.cast::<ID3D11Texture2D>().ok()) {
+            Some(tex) => self.staging.read_cropped(
+                &self.device,
+                &self.context,
+                &tex,
+                mon_w,
+                mon_h,
+                self.rotation,
+                crop,
+                preview_size,
+                pool,
+            ),
+            None => Err(ReadError::Failed),
+        };
         unsafe {
             let _ = self.duplication.ReleaseFrame();
         }
-        Ok(out)
+        match read_res {
+            Ok(frame) => {
+                self.has_first_frame = true;
+                Ok(Some(frame))
+            }
+            Err(ReadError::UnsupportedFormat) => Err(DxgiError::Unsupported),
+            Err(ReadError::DimensionsChanged) => Err(DxgiError::DimensionsChanged),
+            Err(ReadError::Failed) => Ok(None),
+        }
     }
 }
 
+enum WgcReadResult {
+    Frame(u32, u32, Vec<u32>),
+    NoFrame,
+    DimensionsChanged,
+}
+
 struct WgcCapturer {
+    winrt_dev: IDirect3DDevice,
     pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
+    pool_size: SizeInt32,
     monitor: HMONITOR,
 }
 
@@ -388,7 +546,7 @@ impl WgcCapturer {
         let insp = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi_dev) }
             .map_err(|_| "WinRT D3D device failed")?;
         let winrt_dev = insp
-            .cast::<windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>()
+            .cast::<IDirect3DDevice>()
             .map_err(|_| "IDirect3DDevice cast failed")?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
             &winrt_dev,
@@ -404,8 +562,10 @@ impl WgcCapturer {
         let _ = session.SetIsBorderRequired(false);
         session.StartCapture().map_err(|_| "StartCapture failed")?;
         Ok(Self {
+            winrt_dev,
             pool,
             session,
+            pool_size: size,
             monitor: target,
         })
     }
@@ -420,15 +580,60 @@ impl WgcCapturer {
         mon_h: u32,
         crop: CropRect,
         preview_size: [u32; 2],
-    ) -> Option<(u32, u32, Vec<u32>)> {
-        let frame = self.pool.TryGetNextFrame().ok()?;
-        let surf = frame.Surface().ok()?;
-        let access: windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess =
-            surf.cast().ok()?;
-        let tex: ID3D11Texture2D = unsafe { access.GetInterface() }.ok()?;
-        let out = staging.read_cropped(device, context, &tex, mon_w, mon_h, crop, preview_size);
+        pool: &FramePool,
+    ) -> WgcReadResult {
+        // Drain any older queued frames so we always read the freshest surface.
+        let mut latest = None;
+        while let Ok(next) = self.pool.TryGetNextFrame() {
+            if let Some(prev) = latest.replace(next) {
+                let _ = prev.Close();
+            }
+        }
+        let Some(frame) = latest else {
+            return WgcReadResult::NoFrame;
+        };
+
+        if let Ok(content_size) = frame.ContentSize()
+            && content_size.Width > 0
+            && content_size.Height > 0
+            && (content_size.Width != self.pool_size.Width
+                || content_size.Height != self.pool_size.Height)
+        {
+            let _ = self.pool.Recreate(
+                &self.winrt_dev,
+                DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                2,
+                content_size,
+            );
+            self.pool_size = content_size;
+            let _ = frame.Close();
+            return WgcReadResult::DimensionsChanged;
+        }
+
+        let res = (|| -> Result<(u32, u32, Vec<u32>), ReadError> {
+            let surf = frame.Surface().map_err(|_| ReadError::Failed)?;
+            let access: windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess =
+                surf.cast().map_err(|_| ReadError::Failed)?;
+            let tex: ID3D11Texture2D =
+                unsafe { access.GetInterface() }.map_err(|_| ReadError::Failed)?;
+            staging.read_cropped(
+                device,
+                context,
+                &tex,
+                mon_w,
+                mon_h,
+                DisplayRotation::Identity,
+                crop,
+                preview_size,
+                pool,
+            )
+        })();
         let _ = frame.Close();
-        out
+        match res {
+            Ok((w, h, pixels)) => WgcReadResult::Frame(w, h, pixels),
+            Err(ReadError::DimensionsChanged) => WgcReadResult::DimensionsChanged,
+            Err(_) => WgcReadResult::NoFrame,
+        }
     }
 }
 
@@ -623,19 +828,23 @@ fn win_loop(
     control: Arc<(Mutex<CaptureTarget>, Condvar)>,
     shutdown: Arc<AtomicBool>,
     fps_bits: Arc<AtomicU32>,
+    pool: FramePool,
     on_event: Arc<dyn Fn(CaptureEvent) + Send + Sync>,
 ) {
-    let d3d = create_d3d11_device();
-    let mut staging = StagingReadback::new();
+    let wgc_d3d = create_d3d11_device_for_adapter(None);
+    let mut wgc_staging = StagingReadback::new();
     let mut monitors: Vec<WinMonitorEntry> = Vec::new();
     let mut monitor_infos: Vec<MonitorInfo> = Vec::new();
-    let mut tier = if d3d.is_some() { Tier::Dxgi } else { Tier::Gdi };
+    let mut tier = Tier::Dxgi;
     let mut dxgi: Option<DxgiDuplicator> = None;
     let mut wgc: Option<WgcCapturer> = None;
     let mut gdi: Option<WinGdiCapturer> = None;
     let mut last_gdi_hash: Option<(u64, u32, u32, u32, [u32; 4])> = None;
     let mut last_frame_at: Option<Instant> = None;
     let mut fps_ema = 0.0_f32;
+    let mut force_refresh_monitors = false;
+    let mut consecutive_dim_mismatches: u32 = 0;
+    let mut last_geom_check = Instant::now();
 
     while !shutdown.load(Ordering::Relaxed) {
         let target = {
@@ -652,7 +861,8 @@ fn win_loop(
             break;
         }
 
-        if target.refresh_monitors || monitors.is_empty() {
+        if target.refresh_monitors || force_refresh_monitors || monitors.is_empty() {
+            force_refresh_monitors = false;
             monitors = enumerate_monitors();
             monitor_infos = monitors.iter().map(|m| m.info.clone()).collect();
             on_event(CaptureEvent::Monitors(monitor_infos.clone()));
@@ -663,9 +873,11 @@ fn win_loop(
                 wait_cond(&control, &shutdown, Duration::from_millis(750));
                 continue;
             }
-            tier = if d3d.is_some() { Tier::Dxgi } else { Tier::Gdi };
+            tier = Tier::Dxgi;
             dxgi = None;
             wgc = None;
+            last_gdi_hash = None;
+            last_geom_check = Instant::now();
         }
 
         let active_idx = resolve_monitor_index(
@@ -675,32 +887,43 @@ fn win_loop(
             target.monitor_index,
         );
         let mon = &monitors[active_idx];
+        if last_geom_check.elapsed() >= Duration::from_millis(250) {
+            last_geom_check = Instant::now();
+            if monitor_geometry_changed(mon) {
+                dxgi = None;
+                wgc = None;
+                force_refresh_monitors = true;
+                continue;
+            }
+        }
         let tick_start = Instant::now();
 
         match tier {
             Tier::Dxgi => {
-                let (device, context) = d3d.as_ref().unwrap();
                 if dxgi.as_ref().is_none_or(|d| d.monitor != mon.handle) {
-                    match DxgiDuplicator::try_create(device, mon.handle) {
+                    match DxgiDuplicator::try_create(mon.handle) {
                         Ok(d) => dxgi = Some(d),
                         Err(_) => {
                             dxgi = None;
-                            tier = Tier::Wgc;
+                            tier = if wgc_d3d.is_some() {
+                                Tier::Wgc
+                            } else {
+                                Tier::Gdi
+                            };
                             continue;
                         }
                     }
                 }
                 if let Some(d) = dxgi.as_mut() {
                     match d.acquire_and_read(
-                        device,
-                        context,
-                        &mut staging,
                         mon.info.width,
                         mon.info.height,
                         target.crop,
                         target.preview_phys_size,
+                        &pool,
                     ) {
                         Ok(Some((w, h, pixels))) => {
+                            consecutive_dim_mismatches = 0;
                             let now = Instant::now();
                             if let Some(prev) = last_frame_at {
                                 fps_ema =
@@ -718,21 +941,47 @@ fn win_loop(
                             }));
                         }
                         Ok(None) => {}
-                        Err(true) => {
+                        Err(DxgiError::AccessLost) => {
                             dxgi = None;
+                            consecutive_dim_mismatches = 0;
+                            force_refresh_monitors = true;
                             wait_cond(&control, &shutdown, Duration::from_millis(100));
                             continue;
                         }
-                        Err(false) => {
+                        Err(DxgiError::DimensionsChanged) => {
                             dxgi = None;
-                            tier = Tier::Wgc;
+                            consecutive_dim_mismatches =
+                                consecutive_dim_mismatches.saturating_add(1);
+                            if consecutive_dim_mismatches >= 3 {
+                                consecutive_dim_mismatches = 0;
+                                tier = if wgc_d3d.is_some() {
+                                    Tier::Wgc
+                                } else {
+                                    Tier::Gdi
+                                };
+                            } else {
+                                force_refresh_monitors = true;
+                                wait_cond(&control, &shutdown, Duration::from_millis(100));
+                            }
+                            continue;
+                        }
+                        Err(DxgiError::Unsupported) => {
+                            dxgi = None;
+                            tier = if wgc_d3d.is_some() {
+                                Tier::Wgc
+                            } else {
+                                Tier::Gdi
+                            };
                             continue;
                         }
                     }
                 }
             }
             Tier::Wgc => {
-                let (device, context) = d3d.as_ref().unwrap();
+                let Some((device, context)) = wgc_d3d.as_ref() else {
+                    tier = Tier::Gdi;
+                    continue;
+                };
                 if wgc.as_ref().is_none_or(|w| w.monitor != mon.handle) {
                     match WgcCapturer::try_create(device, mon.handle) {
                         Ok(w) => wgc = Some(w),
@@ -743,31 +992,41 @@ fn win_loop(
                         }
                     }
                 }
-                if let Some(w) = wgc.as_mut()
-                    && let Some((fw, fh, pixels)) = w.try_read(
+                if let Some(w) = wgc.as_mut() {
+                    match w.try_read(
                         device,
                         context,
-                        &mut staging,
+                        &mut wgc_staging,
                         mon.info.width,
                         mon.info.height,
                         target.crop,
                         target.preview_phys_size,
-                    )
-                {
-                    let now = Instant::now();
-                    if let Some(prev) = last_frame_at {
-                        fps_ema = update_fps_ema(fps_ema, now.duration_since(prev).as_secs_f32());
-                        fps_bits.store(fps_ema.to_bits(), Ordering::Relaxed);
+                        &pool,
+                    ) {
+                        WgcReadResult::Frame(fw, fh, pixels) => {
+                            let now = Instant::now();
+                            if let Some(prev) = last_frame_at {
+                                fps_ema =
+                                    update_fps_ema(fps_ema, now.duration_since(prev).as_secs_f32());
+                                fps_bits.store(fps_ema.to_bits(), Ordering::Relaxed);
+                            }
+                            last_frame_at = Some(now);
+                            on_event(CaptureEvent::Frame(CapturedFrame {
+                                width: fw,
+                                height: fh,
+                                source_size: [mon.info.width, mon.info.height],
+                                captured_crop: target.crop,
+                                pixels,
+                                backend: "WGC",
+                            }));
+                        }
+                        WgcReadResult::DimensionsChanged => {
+                            force_refresh_monitors = true;
+                            wait_cond(&control, &shutdown, Duration::from_millis(100));
+                            continue;
+                        }
+                        WgcReadResult::NoFrame => {}
                     }
-                    last_frame_at = Some(now);
-                    on_event(CaptureEvent::Frame(CapturedFrame {
-                        width: fw,
-                        height: fh,
-                        source_size: [mon.info.width, mon.info.height],
-                        captured_crop: target.crop,
-                        pixels,
-                        backend: "WGC",
-                    }));
                 }
             }
             Tier::Gdi => {
@@ -810,7 +1069,7 @@ fn win_loop(
                         let key = (hash, dw, dh, mon.info.id, ckey);
                         if last_gdi_hash != Some(key) {
                             last_gdi_hash = Some(key);
-                            let mut pixels = Vec::new();
+                            let mut pixels = pool.take((dw as usize).saturating_mul(dh as usize));
                             pack_bgra_region(
                                 bgra,
                                 dw as usize * 4,

@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
 use crate::config::{
-    AppConfig, MAX_OPACITY, MAX_SCALE, MIN_OPACITY, MIN_SCALE, OPACITY_STEP, REFRESH_PRESETS,
-    SCALE_STEP,
+    AppConfig, DEFAULT_SCALE, MAX_OPACITY, MAX_SCALE, MIN_OPACITY, MIN_SCALE, OPACITY_STEP,
+    REFRESH_PRESETS, SCALE_STEP,
 };
 use crate::crop::{CropRect, MIN_CROP_SPAN};
 
@@ -17,22 +17,27 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const RELEASES_URL: &str = "https://github.com/MisterX2000/ScreenMonitor/releases";
 
 pub const HELP_SHORTCUT_ROWS: &[(&str, &str)] = &[
-    ("→ / ←", "Next / previous screen"),
-    ("↑ / ↓", "Scale window up / down"),
-    ("PgUp / PgDn", "Slower / faster refresh rate"),
+    ("→ / ← or 1-9", "Switch screen (next/prev or direct)"),
+    ("↑ / ↓ or PgUp/Dn", "Faster / slower refresh rate"),
+    ("+ / - or Scroll", "Larger / smaller window (0 = reset)"),
+    ("Space", "Pause / resume preview"),
     ("T", "Toggle TopMost"),
     ("B", "Toggle borderless PiP"),
     ("A", "Toggle aspect ratio lock"),
     ("X", "Toggle click-through (re-focus to exit)"),
-    ("[ / ]", "Decrease / increase opacity"),
+    (", / . or [ / ]", "Decrease / increase opacity"),
     ("C / Shift+Drag", "Select crop region"),
     ("Esc / Double-click", "Reset crop (or close overlay)"),
     ("R", "Refresh monitor list"),
     ("Cmd/Ctrl+Shift+R", "Reset settings to defaults"),
-    ("Scroll wheel", "Scale window up / down"),
     ("Right-click", "Open context menu"),
     ("H / ?", "Toggle this help dialog"),
 ];
+
+/// Converts internal scale divisor (`1.0`..=`10.0`) to a user-facing percentage (`100`..=`10`).
+pub fn scale_to_percent(scale: f32) -> u32 {
+    (100.0 / scale.clamp(MIN_SCALE, MAX_SCALE)).round() as u32
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Point {
@@ -239,10 +244,13 @@ pub enum ShortcutAction {
     Escape,
     NextMonitor,
     PrevMonitor,
+    SelectMonitor(usize),
     ScaleUp,
     ScaleDown,
+    ResetScale,
     SlowerRate,
     FasterRate,
+    TogglePause,
     ToggleTopMost,
     ToggleBorderless,
     ToggleAspectLock,
@@ -267,6 +275,7 @@ pub enum HostCommand {
     SetShowHelp(bool),
     #[allow(dead_code)]
     OpenUrl(&'static str),
+    ClearFrame,
     ReconfigureCapture,
     RefreshMonitors,
     RedrawOverlay,
@@ -290,6 +299,7 @@ pub struct CoreState {
     pub last_error: Option<String>,
     pub toast: Option<(String, Instant)>,
     pub show_help: bool,
+    pub paused: bool,
     pub click_through: bool,
     click_through_armed: bool,
     pub crop_mode: bool,
@@ -319,6 +329,7 @@ impl CoreState {
             last_error: None,
             toast: None,
             show_help: false,
+            paused: false,
             click_through: false,
             click_through_armed: false,
             crop_mode: false,
@@ -411,8 +422,9 @@ impl CoreState {
 
     pub fn window_title(&self) -> String {
         let idx = self.active_monitor_idx + 1;
-        let suffix = if self.is_cropped() { " (Cropped)" } else { "" };
-        format!("ScreenMonitor - {idx}{suffix}")
+        let crop_suffix = if self.is_cropped() { " (Cropped)" } else { "" };
+        let pause_suffix = if self.paused { " [Paused]" } else { "" };
+        format!("ScreenMonitor - {idx}{crop_suffix}{pause_suffix}")
     }
 
     pub fn initial_window_size(&self) -> Size {
@@ -484,32 +496,63 @@ impl CoreState {
             return;
         }
 
-        let prev_id = self.active_monitor().map(|m| m.id);
+        let prev_active = self
+            .active_monitor()
+            .map(|m| (m.id, m.width, m.height, m.scale_factor_milli));
         let new_idx = resolve_monitor_index(
             &monitors,
             self.config.monitor_id,
             self.config.monitor_name.as_deref(),
             self.config.monitor_index,
         );
-        let switched_by_disconnect =
-            prev_id.is_some() && monitors.get(new_idx).map(|m| m.id) != prev_id;
+        let new_mon = monitors[new_idx].clone();
+        let switched_by_disconnect = prev_active.is_some_and(|(pid, _, _, _)| new_mon.id != pid);
+        let same_mon_changed = prev_active.is_some_and(|(pid, pw, ph, psf)| {
+            new_mon.id == pid
+                && (new_mon.width != pw
+                    || new_mon.height != ph
+                    || new_mon.scale_factor_milli != psf)
+        });
+        let orientation_changed = prev_active.is_some_and(|(pid, pw, ph, _)| {
+            new_mon.id == pid && ((pw > ph) != (new_mon.width > new_mon.height))
+        });
 
         self.monitors = monitors;
         self.active_monitor_idx = new_idx;
-        if let Some(m) = self.monitors.get(new_idx) {
-            self.frame_size = [m.width.max(1), m.height.max(1)];
-            if switched_by_disconnect {
-                self.config.monitor_index = new_idx;
-                self.config.monitor_id = Some(m.id);
-                self.config.monitor_name = Some(m.name.clone());
-                self.mark_dirty();
-                self.show_toast(
-                    format!("Monitor disconnected — switched to Screen {}", new_idx + 1),
-                    cmds,
-                );
-            }
-        }
-        if self.needs_initial_scale_resize {
+        self.frame_size = [new_mon.width.max(1), new_mon.height.max(1)];
+
+        if switched_by_disconnect {
+            self.config.monitor_index = new_idx;
+            self.config.monitor_id = Some(new_mon.id);
+            self.config.monitor_name = Some(new_mon.name.clone());
+            self.config.crop = None;
+            self.crop_mode = false;
+            self.crop_drag_start = None;
+            self.crop_drag_current = None;
+            self.needs_initial_scale_resize = false;
+            self.apply_scale_resize(cmds);
+            cmds.push(HostCommand::ClearFrame);
+            self.mark_dirty();
+            self.show_toast(
+                format!("Monitor disconnected — switched to Screen {}", new_idx + 1),
+                cmds,
+            );
+        } else if same_mon_changed {
+            self.config.crop = None;
+            self.crop_mode = false;
+            self.crop_drag_start = None;
+            self.crop_drag_current = None;
+            self.needs_initial_scale_resize = false;
+            self.apply_scale_resize(cmds);
+            cmds.push(HostCommand::ClearFrame);
+            self.mark_dirty();
+            let msg = if orientation_changed {
+                format!("Display rotated ({}×{})", new_mon.width, new_mon.height)
+            } else {
+                format!("Display resized ({}×{})", new_mon.width, new_mon.height)
+            };
+            self.show_toast(msg, cmds);
+        } else if self.needs_initial_scale_resize {
             self.needs_initial_scale_resize = false;
             self.apply_scale_resize(cmds);
         }
@@ -522,21 +565,6 @@ impl CoreState {
         if self.last_error != err {
             self.last_error = err;
             cmds.push(HostCommand::RedrawOverlay);
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn rate_tooltip(&self) -> String {
-        if self.capture_backend.is_empty() {
-            format!(
-                "Left-click: Faster (PgDn)\nRight-click: Slower (PgUp)\nActual: {:.1} fps",
-                self.actual_fps
-            )
-        } else {
-            format!(
-                "Left-click: Faster (PgDn)\nRight-click: Slower (PgUp)\nActual: {:.1} fps ({})",
-                self.actual_fps, self.capture_backend
-            )
         }
     }
 
@@ -591,6 +619,7 @@ impl CoreState {
         self.crop_drag_start = None;
         self.crop_drag_current = None;
         self.apply_scale_resize(cmds);
+        cmds.push(HostCommand::ClearFrame);
         cmds.push(HostCommand::SetTitle(self.window_title()));
         cmds.push(HostCommand::ReconfigureCapture);
         cmds.push(HostCommand::RedrawStatusBar);
@@ -600,6 +629,12 @@ impl CoreState {
             format!("Screen {}/{}: {}", idx + 1, self.monitors.len(), info.name),
             cmds,
         );
+    }
+
+    pub fn select_monitor_direct(&mut self, idx: usize, cmds: &mut Vec<HostCommand>) {
+        if idx < self.monitors.len() && idx != self.active_monitor_idx {
+            self.select_monitor(idx, cmds);
+        }
     }
 
     pub fn cycle_monitor(&mut self, delta: isize, cmds: &mut Vec<HostCommand>) {
@@ -617,7 +652,27 @@ impl CoreState {
         self.apply_scale_resize(cmds);
         cmds.push(HostCommand::RedrawStatusBar);
         self.mark_dirty();
-        self.show_toast(format!("Scale: {:.1}", clamped), cmds);
+        self.show_toast(format!("Size: {}%", scale_to_percent(clamped)), cmds);
+    }
+
+    pub fn reset_scale(&mut self, cmds: &mut Vec<HostCommand>) {
+        self.set_scale(DEFAULT_SCALE, cmds);
+    }
+
+    pub fn toggle_pause(&mut self, cmds: &mut Vec<HostCommand>) {
+        self.paused = !self.paused;
+        cmds.push(HostCommand::SetTitle(self.window_title()));
+        cmds.push(HostCommand::ReconfigureCapture);
+        cmds.push(HostCommand::RedrawStatusBar);
+        cmds.push(HostCommand::RedrawOverlay);
+        self.show_toast(
+            if self.paused {
+                "Preview paused (Space to resume)"
+            } else {
+                "Preview resumed"
+            },
+            cmds,
+        );
     }
 
     pub fn adjust_scale(&mut self, delta: f32, cmds: &mut Vec<HostCommand>) {
@@ -877,6 +932,7 @@ impl CoreState {
         self.crop_mode = false;
         self.crop_drag_start = None;
         self.crop_drag_current = None;
+        self.paused = false;
 
         if self.click_through {
             self.click_through = false;
@@ -897,6 +953,7 @@ impl CoreState {
         } else {
             self.active_monitor_idx = 0;
         }
+        cmds.push(HostCommand::ClearFrame);
         cmds.push(HostCommand::ReconfigureCapture);
         self.apply_scale_resize(cmds);
         cmds.push(HostCommand::SetTitle(self.window_title()));
@@ -922,10 +979,13 @@ impl CoreState {
             }
             ShortcutAction::NextMonitor => self.cycle_monitor(1, cmds),
             ShortcutAction::PrevMonitor => self.cycle_monitor(-1, cmds),
+            ShortcutAction::SelectMonitor(idx) => self.select_monitor_direct(idx, cmds),
             ShortcutAction::ScaleUp => self.adjust_scale(-SCALE_STEP, cmds),
             ShortcutAction::ScaleDown => self.adjust_scale(SCALE_STEP, cmds),
+            ShortcutAction::ResetScale => self.reset_scale(cmds),
             ShortcutAction::SlowerRate => self.cycle_refresh_rate(1, cmds),
             ShortcutAction::FasterRate => self.cycle_refresh_rate(-1, cmds),
+            ShortcutAction::TogglePause => self.toggle_pause(cmds),
             ShortcutAction::ToggleTopMost => self.toggle_top_most(cmds),
             ShortcutAction::ToggleBorderless => self.toggle_borderless(cmds),
             ShortcutAction::ToggleAspectLock => self.toggle_aspect_lock(cmds),
@@ -1387,5 +1447,78 @@ mod tests {
 
         core.handle_action(ShortcutAction::Escape, &mut cmds);
         assert!(!core.is_cropped());
+    }
+
+    #[test]
+    fn scale_to_percent_matches_expected_presets() {
+        assert_eq!(scale_to_percent(1.0), 100);
+        assert_eq!(scale_to_percent(2.0), 50);
+        assert_eq!(scale_to_percent(3.0), 33);
+        assert_eq!(scale_to_percent(4.0), 25);
+        assert_eq!(scale_to_percent(5.0), 20);
+        assert_eq!(scale_to_percent(10.0), 10);
+    }
+
+    #[test]
+    fn monitor_rotation_resizes_window_clears_frame_and_resets_crop() {
+        let mut core = CoreState::new(AppConfig::default(), true, false);
+        let mut cmds = Vec::new();
+        core.set_monitors(sample_monitors(), &mut cmds);
+        core.config.crop = Some(CropRect {
+            min_x: 0.1,
+            min_y: 0.1,
+            max_x: 0.6,
+            max_y: 0.6,
+        });
+        cmds.clear();
+
+        // Rotate primary monitor 1920x1080 -> 1080x1920 (same id=10).
+        let mut rotated = sample_monitors();
+        rotated[0].width = 1080;
+        rotated[0].height = 1920;
+        core.set_monitors(rotated, &mut cmds);
+
+        assert!(!core.is_cropped(), "crop should reset on display rotation");
+        assert!(cmds.contains(&HostCommand::ClearFrame));
+        let resized = cmds.iter().find_map(|c| match c {
+            HostCommand::SetInnerSize(s) => Some(*s),
+            _ => None,
+        });
+        let sz = resized.expect("window should resize on rotation");
+        assert!(
+            sz.h > sz.w,
+            "expected portrait window size after rotation, got {sz:?}"
+        );
+    }
+
+    #[test]
+    fn direct_monitor_select_and_pause_and_reset_scale() {
+        let mut core = CoreState::new(AppConfig::default(), true, false);
+        let mut cmds = Vec::new();
+        core.set_monitors(sample_monitors(), &mut cmds);
+
+        // Out-of-range direct select (e.g. pressing '5' with 2 monitors) does nothing.
+        cmds.clear();
+        core.handle_action(ShortcutAction::SelectMonitor(4), &mut cmds);
+        assert_eq!(core.active_monitor_idx, 0);
+        assert!(cmds.is_empty());
+
+        // In-range direct select switches directly.
+        core.handle_action(ShortcutAction::SelectMonitor(1), &mut cmds);
+        assert_eq!(core.active_monitor_idx, 1);
+        assert!(cmds.contains(&HostCommand::ClearFrame));
+
+        // Space toggles pause and updates title.
+        cmds.clear();
+        core.handle_action(ShortcutAction::TogglePause, &mut cmds);
+        assert!(core.paused);
+        assert!(core.window_title().contains("[Paused]"));
+        assert!(cmds.contains(&HostCommand::ReconfigureCapture));
+
+        // ResetScale restores DEFAULT_SCALE.
+        core.config.scale = 5.0;
+        cmds.clear();
+        core.handle_action(ShortcutAction::ResetScale, &mut cmds);
+        assert!((core.config.scale - DEFAULT_SCALE).abs() < 1e-4);
     }
 }

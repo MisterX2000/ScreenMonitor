@@ -15,8 +15,7 @@ use pw::spa::param::video::{VideoFormat, VideoInfoRaw};
 use pw::spa::pod::Pod;
 use pw::spa::utils::Direction;
 
-use crate::capture::{CaptureEvent, CaptureTarget, CapturedFrame, pack_bgra_region};
-use crate::crop::CropRect;
+use crate::capture::{CaptureEvent, CaptureTarget, CapturedFrame, FramePool, pack_bgra_region};
 use crate::state::{MonitorInfo, fit_capture_size, update_fps_ema};
 
 pub struct WaylandCaptureWorker {
@@ -30,6 +29,7 @@ impl WaylandCaptureWorker {
     pub fn spawn(
         restore_token: Option<String>,
         initial: CaptureTarget,
+        pool: FramePool,
         on_event: Arc<dyn Fn(CaptureEvent) + Send + Sync>,
     ) -> Self {
         let control = Arc::new(Mutex::new(initial));
@@ -46,6 +46,7 @@ impl WaylandCaptureWorker {
                     c_ctrl,
                     c_shut,
                     c_fps,
+                    pool,
                     Arc::clone(&on_event),
                 ) {
                     on_event(CaptureEvent::Error(Some(err)));
@@ -83,6 +84,7 @@ fn run_portal_and_pipewire(
     control: Arc<Mutex<CaptureTarget>>,
     shutdown: Arc<AtomicBool>,
     fps_bits: Arc<AtomicU32>,
+    pool: FramePool,
     cb: Arc<dyn Fn(CaptureEvent) + Send + Sync>,
 ) -> Result<(), String> {
     let (fd, node_id, new_token, size) =
@@ -105,7 +107,7 @@ fn run_portal_and_pipewire(
     if shutdown.load(Ordering::Relaxed) {
         return Ok(());
     }
-    run_pipewire_loop(fd, node_id, control, shutdown, fps_bits, cb)
+    run_pipewire_loop(fd, node_id, control, shutdown, fps_bits, pool, cb)
 }
 
 async fn open_portal_stream(
@@ -154,7 +156,7 @@ struct StreamState {
     format: VideoInfoRaw,
     last_emit: Option<Instant>,
     fps_ema: f32,
-    announced: bool,
+    last_size: Option<(u32, u32)>,
 }
 
 fn run_pipewire_loop(
@@ -163,6 +165,7 @@ fn run_pipewire_loop(
     control: Arc<Mutex<CaptureTarget>>,
     shutdown: Arc<AtomicBool>,
     fps_bits: Arc<AtomicU32>,
+    pool: FramePool,
     cb: Arc<dyn Fn(CaptureEvent) + Send + Sync>,
 ) -> Result<(), String> {
     pw::init();
@@ -192,7 +195,7 @@ fn run_pipewire_loop(
         format: VideoInfoRaw::default(),
         last_emit: None,
         fps_ema: 0.0,
-        announced: false,
+        last_size: None,
     };
 
     let _listener = stream
@@ -206,8 +209,11 @@ fn run_pipewire_loop(
             }
             if user_data.format.parse(param).is_ok() {
                 let sz = user_data.format.size();
-                if sz.width > 0 && sz.height > 0 && !user_data.announced {
-                    user_data.announced = true;
+                if sz.width > 0
+                    && sz.height > 0
+                    && user_data.last_size != Some((sz.width, sz.height))
+                {
+                    user_data.last_size = Some((sz.width, sz.height));
                     cb_param(CaptureEvent::Monitors(vec![MonitorInfo {
                         id: node_id,
                         name: "Wayland Display".to_string(),
@@ -265,20 +271,21 @@ fn run_pipewire_loop(
                 return;
             }
             let slice = &raw[offset..end];
+            let (rx, ry, cw, ch) = target.crop.to_pixel_rect(sz.width, sz.height);
             let (dw, dh) = fit_capture_size(
-                sz.width,
-                sz.height,
+                cw,
+                ch,
                 target.preview_phys_size[0],
                 target.preview_phys_size[1],
             );
-            let mut pixels = Vec::new();
+            let mut pixels = pool.take((dw as usize).saturating_mul(dh as usize));
             pack_bgra_region(
                 slice,
                 stride,
-                0,
-                0,
-                sz.width as usize,
-                sz.height as usize,
+                rx as usize,
+                ry as usize,
+                cw as usize,
+                ch as usize,
                 dw,
                 dh,
                 is_rgba,
@@ -294,7 +301,7 @@ fn run_pipewire_loop(
                 width: dw,
                 height: dh,
                 source_size: [sz.width, sz.height],
-                captured_crop: CropRect::full(),
+                captured_crop: target.crop,
                 pixels,
                 backend: "PipeWire",
             }));

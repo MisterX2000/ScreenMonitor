@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Upward-anchored popup menus for bottom status bar picker chips (`Screen`, `Size`, `Rate`, `Opacity`), 1-click toggles for `TopMost`, `Aspect`, `Cropped`, `Paused`, and `?`, plus right-click anywhere on the status bar to open the full context menu.
+- `Space` pause/resume preview with a visible `Paused` indicator pill and status bar badge.
+- Direct monitor switching with number keys `1`–`9`, window resizing with `+`/`=`/`-` (including Numpad) and `0` to reset to default size, and Option/AltGr-friendly `,` / `.` opacity shortcuts alongside `[` / `]`.
+- Real macOS display names (`NSScreen::localizedName`) and physical Retina resolutions in the Monitors menu.
+
+### Changed
+- Reworked keyboard shortcuts so `↑`/`↓` and `PgUp`/`PgDn` control refresh rate (faster/slower FPS), while `+`/`-`/scroll wheel resize the window.
+- Displayed window scale as percentages (`Size: 33%`, `100%`, `50%`, `33%`, `25%`, `20%`) while preserving `config.toml` `scale` divisor compatibility.
+- Improved PiP sharpness and reduced per-frame allocations with recycled frame pixel buffers, reused blit scanline maps, guarded `softbuffer::Surface::resize`, margin-only background clears, and fast 2×2 box downscaling.
+- Auto-hide version and non-active secondary status bar chips on narrow windows so nothing overlaps `?`, added subtle hover/active pill highlights, anchored the Rate tooltip directly above the Rate chip, and clipped Help overlay text on narrow windows.
+
+### Fixed
+- Fixed context menu hover highlight offset across separators and disabled rows, measured exact submenu widths, prioritized submenu hit-testing over overlapping main-menu rows, clipped menu overflow, reset stale cursor icons over open menus, and blocked background keyboard/wheel input while a menu is open.
+- Fixed missing menu glyphs (`✓`, `▸`, and UI symbols) across Windows/macOS/Linux by drawing crisp vector checkmarks and right-aligned submenu arrows and adding symbol font fallback (`seguisym.ttf` / `Apple Symbols.ttf` / `DejaVuSans.ttf`).
+- Fixed rotated display capture and layout across all platforms:
+  - **Windows**: handled `DXGI_MODE_ROTATION` (90°/180°/270°) with rotated crop mapping, multi-GPU adapter selection, HDR format fallback, `DXGI_ERROR_ACCESS_LOST` re-enumeration, and WGC `ContentSize` pool recreation + stale frame draining.
+  - **macOS**: recreated `SCStream` on display dimension/orientation changes, registered `CGDisplayRegisterReconfigurationCallback`, omitted `sourceRect` when uncropped, and guarded macOS 14+ `setPreservesAspectRatio:` with `respondsToSelector:`.
+  - **Linux**: subscribed to X11 RandR change notifications, fixed X11 `is_primary` detection, allowed Wayland PipeWire format-change resolution updates, and cropped Wayland frames before downscaling.
+  - **Shared**: auto-resized the window to the rotated orientation at the current scale, cleared stale pre-rotation frames, and reset active crops on orientation/resolution changes.
+- Fixed Windows opacity changes below 100% being skipped by an early return in `set_windows_window_opacity`.
+- Fixed stuck `pointer_down` state after borderless window drag/resize (which broke aspect-ratio snapping and idle `ControlFlow::Wait`), and added `WindowEvent::CursorLeft` cleanup for sticky hover tooltips and PiP pills.
+
 ## [2.0.0-rc.8] - 2026-12-27
 
 ### Security

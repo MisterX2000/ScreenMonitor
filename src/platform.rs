@@ -36,6 +36,41 @@ pub fn macos_window_number(window: &Window) -> isize {
     0
 }
 
+#[cfg(target_os = "macos")]
+pub fn macos_enrich_monitors(monitors: &mut [crate::state::MonitorInfo]) {
+    use objc2::rc::Retained;
+    use objc2_app_kit::NSScreen;
+    use objc2_foundation::{MainThreadMarker, NSNumber, NSString};
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let screens = NSScreen::screens(mtm);
+    let key = NSString::from_str("NSScreenNumber");
+    for i in 0..screens.count() {
+        let screen = screens.objectAtIndex(i);
+        let desc = screen.deviceDescription();
+        let Some(val) = desc.objectForKey(&key) else {
+            continue;
+        };
+        let Ok(num) = Retained::downcast::<NSNumber>(val) else {
+            continue;
+        };
+        let display_id = num.unsignedIntValue();
+        let localized = screen.localizedName().to_string();
+        if !localized.is_empty() {
+            for mon in monitors.iter_mut() {
+                if mon.id == display_id {
+                    mon.name = localized.clone();
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn macos_enrich_monitors(_monitors: &mut [crate::state::MonitorInfo]) {}
+
 #[cfg(target_os = "windows")]
 fn win32_hwnd(window: &Window) -> Option<windows::Win32::Foundation::HWND> {
     use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
@@ -70,9 +105,6 @@ pub fn set_windows_window_opacity(
         let has_transparent = (ex_style & WS_EX_TRANSPARENT.0 as isize) != 0;
 
         if alpha < 255 || click_through {
-            if !force && has_layered && (has_transparent == click_through) {
-                return true;
-            }
             let mut next = ex_style | WS_EX_LAYERED.0 as isize;
             if click_through {
                 next |= WS_EX_TRANSPARENT.0 as isize;

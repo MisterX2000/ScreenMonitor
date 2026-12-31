@@ -4,46 +4,49 @@ A lightweight, cross-platform screen monitor and Picture-in-Picture preview util
 
 ## Features
 
-- **Minimal UI**: Live aspect-preserved display preview with a slim clickable bottom status bar and a clickable version link to GitHub Releases.
+- **Minimal UI**: Live aspect-preserved display preview with a slim clickable bottom status bar (click picker chips for upward-anchored popup menus, 1-click toggle chips, right-click anywhere for the full context menu) and a clickable version link to GitHub Releases.
 - **Automatic Light/Dark mode**: Follows the native OS theme automatically on Windows, macOS, and Linux.
-- **Borderless PiP mode**: Press `B` to toggle frameless mode — drag anywhere to move, drag edges/corners to resize, hover near the bottom for a quick status pill. Preserves the current window size across toggles, and `Scale` updates dynamically as you resize.
-- **Optional aspect ratio lock**: Disabled by default; press `A` (or toggle in the right-click menu) to snap the window to exact zero-border screen proportions after resizing.
+- **Borderless PiP mode**: Press `B` to toggle frameless mode — drag anywhere to move, drag edges/corners to resize, hover near the bottom for a quick status pill. Preserves the current window size across toggles, and `Size` updates dynamically as you resize.
+- **Optional aspect ratio lock**: Disabled by default; press `A` (or click `Aspect` / toggle in the context menu) to snap the window to exact zero-border screen proportions after resizing.
 - **Region cropping**: `Shift+Drag` (or press `C`) to zoom into any region of a display with hardware/capture-side cropping where supported; `Esc` or double-click to reset.
-- **Opacity & click-through**: Adjust true window transparency (`[` / `]`, 15%–100%) and toggle mouse pass-through (`X`). Re-focus the window via `Alt+Tab` / `Cmd+Tab` / Taskbar / Dock to automatically exit click-through mode.
+- **Opacity & click-through**: Adjust true window transparency (`,` / `.` or `[` / `]`, 15%–100%) and toggle mouse pass-through (`X`). Re-focus the window via `Alt+Tab` / `Cmd+Tab` / Taskbar / Dock to automatically exit click-through mode.
 - **Self-capture exclusion**: Enabled by default on Windows (`WDA_EXCLUDEFROMCAPTURE`) and macOS (`SCContentFilter` excluding own window) so previews never recurse into themselves.
-- **Smart power saving**: Event-driven native capture backends (DXGI Desktop Duplication → WGC → GDI on Windows; `ScreenCaptureKit` on macOS; X11 `MIT-SHM`/`XDamage` and Wayland `ashpd`/`PipeWire` on Linux), `ControlFlow::Wait` when idle, automatic pause when minimized/hidden, and transient rasterize-and-drop glyph caching.
+- **Smart power saving & crisp scaling**: Event-driven native capture backends (DXGI Desktop Duplication → WGC → GDI on Windows; `ScreenCaptureKit` on macOS; X11 `MIT-SHM`/`XDamage` and Wayland `ashpd`/`PipeWire` on Linux), live display rotation handling, `Space` pause/resume, `ControlFlow::Wait` when idle, recycled frame buffers, 2×2 box downscaling for sharper small text, and transient rasterize-and-drop glyph caching.
 - **Persistent settings**: Remembers selected monitor, scale, refresh rate, TopMost, borderless mode, opacity, window position/size, and crop region across restarts (stored as TOML in your OS config directory). Click-through is never persisted so the app always launches interactive.
 
 ## Hotkeys
 
 | Key | Action |
 | --- | --- |
-| `→` | Next screen |
-| `←` | Previous screen |
-| `↑` | Scale window up |
-| `↓` | Scale window down |
-| `PageUp` | Slower refresh rate |
-| `PageDown` | Faster refresh rate |
+| `→` / `←` | Next / previous screen |
+| `1`–`9` | Jump directly to screen 1–9 |
+| `↑` / `PageUp` | Faster refresh rate (increase FPS) |
+| `↓` / `PageDown` | Slower refresh rate (decrease FPS) |
+| `+` / `=` | Larger window (including Numpad `+`) |
+| `-` | Smaller window (including Numpad `-`) |
+| `0` | Reset window size to default (33%) |
+| `Space` | Pause / resume preview |
 | `T` | Toggle TopMost |
 | `B` | Toggle borderless PiP mode |
 | `A` | Toggle aspect ratio lock |
 | `X` | Toggle click-through (re-focus window to exit) |
-| `[` / `]` | Decrease / increase window opacity |
+| `,` / `.` or `[` / `]` | Decrease / increase window opacity |
 | `C` | Toggle crop selection mode |
 | `R` | Refresh monitor list |
 | `Cmd/Ctrl+Shift+R` | Reset settings to defaults |
-| `Esc` | Close help overlay, cancel crop mode, or reset crop |
+| `Esc` | Close menu/help overlay, cancel crop mode, or reset crop |
 | `H` / `?` | Toggle shortcut help overlay |
 
 ## Mouse Controls
 
 | Action | Effect |
 | --- | --- |
-| Scroll wheel | Scale window up / down |
+| Scroll wheel | Larger / smaller window |
 | `Shift+Drag` | Select region crop |
 | Double-click preview | Reset crop to full screen |
-| Right-click preview | Open context menu (monitors, rate, scale, crop, opacity, toggles) |
-| Click status bar chips | Cycle screen / scale / rate, reset crop/opacity, toggle TopMost, open help |
+| Right-click (preview or status bar) | Open full context menu |
+| Click status bar picker chips | Open upward popup menu (`Screen`, `Size`, `Rate`, `Opacity`) |
+| Click status bar toggle chips | 1-click toggle for `TopMost`, `Aspect`, `Cropped`, `Paused`, `?` |
 | Drag window (PiP mode) | Move frameless window; drag edges/corners to resize |
 
 ## Configuration & CLI Options
