@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Updated `zbus` (`6.9.0` → `6.11.1`) in `Cargo.lock` to fix `RUSTSEC-2026-0740`.
+
 ## [2.0.0-rc.10] - 2026-12-31
 
 ### Changed
