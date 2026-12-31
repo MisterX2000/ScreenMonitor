@@ -4,6 +4,14 @@ A lightweight, cross-platform screen monitor and Picture-in-Picture preview util
 
 ## Download
 
+<a href="https://apps.microsoft.com/detail/9P18RMBMX3FC">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://get.microsoft.com/images/en-us%20light.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="https://get.microsoft.com/images/en-us%20dark.svg" />
+    <img src="https://get.microsoft.com/images/en-us%20dark.svg" alt="Download from Microsoft Store" width="180" />
+  </picture>
+</a>
+
 Grab the latest build from [GitHub Releases](https://github.com/MisterX2000/ScreenMonitor/releases/latest):
 
 - **macOS (Apple Silicon)**: `.dmg`
