@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0-rc.10] - 2026-12-31
+
 ### Changed
 - Embedded `Inter-Regular.ttf` (v4.1, SIL OFL 1.1) for consistent cross-platform UI typography without OS font-path lookup or symbol fallback fonts.
 - Modularized `src/renderer.rs` into `src/ui/` (`font`, `draw`, `menu`, `status_bar`, `help`) and split `src/capture/windows.rs` into `src/capture/windows/` (`mod`, `dxgi`, `wgc`, `gdi`).
@@ -144,7 +146,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed legacy C# WinForms project and Azure Pipelines configuration.
 
 <!-- next-url -->
-[Unreleased]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.9...HEAD
+[Unreleased]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.10...HEAD
+[2.0.0-rc.10]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.9...v2.0.0-rc.10
 [2.0.0-rc.9]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.8...v2.0.0-rc.9
 [2.0.0-rc.8]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.7...v2.0.0-rc.8
 [2.0.0-rc.7]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.6...v2.0.0-rc.7
