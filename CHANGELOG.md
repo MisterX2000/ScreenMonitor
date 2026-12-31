@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0-rc.9] - 2026-12-31
+
 ### Added
 - Upward-anchored popup menus for bottom status bar picker chips (`Screen`, `Size`, `Rate`, `Opacity`), 1-click toggles for `TopMost`, `Aspect`, `Cropped`, `Paused`, and `?`, plus right-click anywhere on the status bar to open the full context menu.
 - `Space` pause/resume preview with a visible `Paused` indicator pill and status bar badge.
@@ -133,7 +135,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Removed legacy C# WinForms project and Azure Pipelines configuration.
 
 <!-- next-url -->
-[Unreleased]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.8...HEAD
+[Unreleased]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.9...HEAD
+[2.0.0-rc.9]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.8...v2.0.0-rc.9
 [2.0.0-rc.8]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.7...v2.0.0-rc.8
 [2.0.0-rc.7]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.6...v2.0.0-rc.7
 [2.0.0-rc.6]: https://github.com/MisterX2000/ScreenMonitor/compare/v2.0.0-rc.5...v2.0.0-rc.6
